@@ -64,12 +64,34 @@ profiled:
 @PROFILE_CMT@	$(E) "	MKDIR $@"
 @PROFILE_CMT@	$(Q) mkdir profiled
 
+ifdef FUSE4FS_AGENT
+agent_dir = $(top_srcdir)/FSAgent/agent
+agent_cflags = $(shell pkg-config --cflags libcurl json-c yaml-0.1)
+agent_libs = $(shell pkg-config --libs libcurl json-c yaml-0.1)
+agent_objects = agent_cache_manager.o agent_config.o agent_transport.o
+FUSE4FS_OBJS += $(agent_objects)
+
+fuse4fs.o: $(agent_dir)/agent_cache_manager.h
+fuse4fs.o: CFLAGS += $(agent_cflags) -DFUSE4FS_AGENT \
+	-DFUSE4FS_AGENT_PROMPT='"$(abspath $(top_srcdir)/FSAgent/prompt/cache_policy_default.md)"'
+
+agent_cache_manager.o: $(agent_dir)/agent_cache_manager.c \
+		$(agent_dir)/agent_cache_manager.h $(agent_dir)/openai_agent.h
+	$(Q) $(CC) -c $(ALL_CFLAGS) $(agent_cflags) $< -o $@
+
+agent_config.o: $(agent_dir)/openai_agent.c $(agent_dir)/openai_agent.h
+	$(Q) $(CC) -c $(ALL_CFLAGS) $(agent_cflags) $< -o $@
+
+agent_transport.o: $(agent_dir)/openai_agent/adapter.c $(agent_dir)/openai_agent.h
+	$(Q) $(CC) -c $(ALL_CFLAGS) $(agent_cflags) $< -o $@
+endif
+
 fuse4fs: $(FUSE4FS_OBJS) $(DEPLIBS) $(DEPLIBBLKID) $(DEPLIBUUID) \
 		$(LIBEXT2FS) $(DEPLIBS_E2P)
 	$(E) "	LD $@"
 	$(Q) $(CC) $(ALL_LDFLAGS) -o fuse4fs $(FUSE4FS_OBJS) $(LIBS) \
 		$(LIBFUSE) $(LIBBLKID) $(LIBUUID) $(LIBEXT2FS) $(LIBINTL) \
-		$(CLOCK_GETTIME_LIB) $(SYSLIBS) $(LIBS_E2P)
+		$(CLOCK_GETTIME_LIB) $(SYSLIBS) $(LIBS_E2P) $(agent_libs)
 
 journal.o: $(srcdir)/../debugfs/journal.c
 	$(E) "	CC $<"

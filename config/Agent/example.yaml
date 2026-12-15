@@ -1,0 +1,6 @@
+agent:
+  enabled: false
+  cache_policy: default
+  url: null
+  model: null
+  api_key_env: E2FS_AGENT_API_KEY

@@ -13,6 +13,10 @@
 #define _GNU_SOURCE
 #endif
 #include "config.h"
+
+#ifdef FUSE4FS_AGENT
+#include "../FSAgent/agent/agent_cache_manager.h"
+#endif
 #include <pthread.h>
 #ifdef __linux__
 # include <linux/fs.h>
@@ -243,6 +247,9 @@ enum fuse4fs_opstate {
 /* Main program context */
 #define FUSE4FS_MAGIC		(0xEF53DEADUL)
 struct fuse4fs {
+#ifdef FUSE4FS_AGENT
+	struct e2fs_agent_policy agent_policy;
+#endif
 	unsigned long magic;
 	ext2_filsys fs;
 	pthread_mutex_t bfl;
@@ -1776,6 +1783,16 @@ static inline int fuse_set_feature_flag(struct fuse_conn_info *conn,
 }
 #endif
 
+#ifdef FUSE4FS_AGENT
+static errcode_t fuse4fs_agent_allocate(ext2_filsys fs, blk64_t goal,
+					blk64_t *block, struct blk_alloc_ctx *ctx)
+{
+	struct fuse4fs *ff = fs->priv_data;
+
+	return e2fs_agent_allocate(fs, goal, block, ctx, &ff->agent_policy);
+}
+#endif
+
 static void op_init(void *userdata, struct fuse_conn_info *conn)
 {
 	struct fuse4fs *ff = userdata;
@@ -1800,8 +1817,16 @@ static void op_init(void *userdata, struct fuse_conn_info *conn)
 #endif
 	conn->time_gran = 1;
 
-	if (ff->opstate == F4OP_WRITABLE)
-		fuse4fs_read_bitmaps(ff);
+	if (ff->opstate == F4OP_WRITABLE) {
+		int bitmap_error = fuse4fs_read_bitmaps(ff);
+
+#ifdef FUSE4FS_AGENT
+		if (!bitmap_error && ff->agent_policy.reuse_window)
+			fs->get_alloc_block2 = fuse4fs_agent_allocate;
+#else
+		(void)bitmap_error;
+#endif
+	}
 
 	/*
 	 * Background threads must be started from op_init because libfuse
@@ -6252,6 +6277,21 @@ int main(int argc, char *argv[])
 		fctx.ro = 1;
 	}
 
+#ifdef FUSE4FS_AGENT
+	if (!fctx.ro && !fctx.directio && getenv("E2FS_AGENT_CONFIG")) {
+		const char *prompt = getenv("E2FS_AGENT_PROMPT");
+		int status = e2fs_agent_load(fctx.fs, getenv("E2FS_AGENT_CONFIG"),
+					    prompt ? prompt : FUSE4FS_AGENT_PROMPT,
+					    &fctx.agent_policy);
+
+		if (status > 0)
+			log_printf(&fctx, "Allocation Agent policy loaded (window=%u, sequential=%d).\n",
+				   fctx.agent_policy.reuse_window,
+				   fctx.agent_policy.prefer_sequential);
+		else if (status < 0)
+			err_printf(&fctx, "Allocation Agent policy unavailable.\n");
+	}
+#endif
 	err = fuse4fs_mount(&fctx);
 	if (err) {
 		ret = 32;
