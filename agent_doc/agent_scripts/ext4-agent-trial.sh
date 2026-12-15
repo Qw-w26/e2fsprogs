@@ -7,7 +7,7 @@ trial=$(mktemp -d "$build/agent-trial.XXXXXX")
 host="$trial/ext4"
 mnt="$trial/fuse"
 image="$trial/image"
-config="$repo/config/Agent/env.yaml"
+config=${E2FS_AGENT_TRIAL_CONFIG:-"$repo/config/Agent/env.yaml"}
 fuse_pid=
 
 cleanup()
@@ -26,7 +26,7 @@ trap 'exit 1' HUP INT TERM
 mkdir "$host" "$mnt"
 test "$(findmnt -no FSTYPE -T "$host")" = ext4
 printf 'Logs %s\n' "$trial" >&2
-printf 'backend,repeat,workload,batches,mb_per_s,p99_ms\n'
+printf 'backend,repeat,workload,batches,mb_per_s,p99_ms,fallbacks\n'
 
 run()
 {
@@ -54,6 +54,7 @@ run()
 			return 1
 		}
 		if [ "$backend" = agent ]; then
+			timeout 45 stat "$mnt" >/dev/null
 			grep -q 'Allocation Agent policy loaded' "$out.mount" || {
 				cat "$out.mount" >&2
 				return 1

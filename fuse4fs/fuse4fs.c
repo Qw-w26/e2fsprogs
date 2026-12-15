@@ -1788,8 +1788,13 @@ static errcode_t fuse4fs_agent_allocate(ext2_filsys fs, blk64_t goal,
 					blk64_t *block, struct blk_alloc_ctx *ctx)
 {
 	struct fuse4fs *ff = fs->priv_data;
+	bool active = ff->agent_policy.active;
+	errcode_t err;
 
-	return e2fs_agent_allocate(fs, goal, block, ctx, &ff->agent_policy);
+	err = e2fs_agent_allocate(fs, goal, block, ctx, &ff->agent_policy);
+	if (active && !ff->agent_policy.active)
+		err_printf(ff, "Allocation Agent policy disabled after a runtime failure.\n");
+	return err;
 }
 #endif
 
@@ -1821,7 +1826,7 @@ static void op_init(void *userdata, struct fuse_conn_info *conn)
 		int bitmap_error = fuse4fs_read_bitmaps(ff);
 
 #ifdef FUSE4FS_AGENT
-		if (!bitmap_error && ff->agent_policy.reuse_window)
+		if (!bitmap_error && ff->agent_policy.enabled)
 			fs->get_alloc_block2 = fuse4fs_agent_allocate;
 #else
 		(void)bitmap_error;
@@ -4156,6 +4161,22 @@ static void op_getxattr(fuse_req_t req, fuse_ino_t fino, const char *key,
 	FUSE4FS_CHECK_CONTEXT(req);
 	FUSE4FS_CONVERT_FINO(req, &ino, fino);
 	fs = fuse4fs_start(ff);
+#ifdef FUSE4FS_AGENT
+	if (ino == EXT2_ROOT_INO && !strcmp(key, E2FS_AGENT_FALLBACK_XATTR)) {
+		char count[32];
+
+		plen = snprintf(count, sizeof(count), "%" PRIu64,
+				ff->agent_policy.fallbacks);
+		fuse4fs_finish(ff, 0);
+		if (!len)
+			fuse_reply_xattr(req, plen);
+		else if (len < plen)
+			fuse_reply_err(req, ERANGE);
+		else
+			fuse_reply_buf(req, count, plen);
+		return;
+	}
+#endif
 	if (!ext2fs_has_feature_xattr(fs->super)) {
 		ret = -ENOTSUP;
 		goto out;
@@ -6080,12 +6101,41 @@ static void fuse4fs_com_err_proc(const char *whoami, errcode_t code,
 	fflush(stderr);
 }
 
+#ifdef FUSE4FS_AGENT
+static void fuse4fs_load_agent(struct fuse4fs *ff, int cwd)
+{
+	const char *config = getenv("E2FS_AGENT_CONFIG");
+	const char *prompt = getenv("E2FS_AGENT_PROMPT");
+	int status = -1;
+
+	if (cwd >= 0 && !fchdir(cwd)) {
+		status = e2fs_agent_load(ff->fs, config,
+					prompt ? prompt : FUSE4FS_AGENT_PROMPT,
+					FUSE4FS_AGENT_WORKSPACE,
+					&ff->agent_policy);
+		if (chdir("/"))
+			err_printf(ff, "Could not restore daemon working directory.\n");
+	} else {
+		ff->agent_policy.enabled = true;
+	}
+
+	if (status > 0)
+		log_printf(ff, "Allocation Agent policy loaded.\n");
+	else if (status < 0)
+		err_printf(ff, "Allocation Agent policy unavailable.\n");
+}
+#endif
+
 static int fuse4fs_main(struct fuse_args *args, struct fuse4fs *ff)
 {
 	struct fuse_cmdline_opts opts;
 	struct fuse_session *se;
 	struct fuse_loop_config *loop_config = NULL;
 	int ret = 0;
+#ifdef FUSE4FS_AGENT
+	int agent_cwd = -1;
+	bool use_agent = !ff->ro && !ff->directio && getenv("E2FS_AGENT_CONFIG");
+#endif
 
 	if (fuse_parse_cmdline(args, &opts) != 0) {
 		ret = 1;
@@ -6125,6 +6175,10 @@ static int fuse4fs_main(struct fuse_args *args, struct fuse4fs *ff)
 		goto out_destroy_session;
 	}
 
+#ifdef FUSE4FS_AGENT
+	if (use_agent)
+		agent_cwd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+#endif
 	if (fuse_daemonize(opts.foreground) != 0) {
 		ret = 5;
 		goto out_unmount;
@@ -6139,6 +6193,11 @@ static int fuse4fs_main(struct fuse_args *args, struct fuse4fs *ff)
 	if (ff->logfd >= 0)
 		close(ff->logfd);
 	ff->logfd = -1;
+
+#ifdef FUSE4FS_AGENT
+	if (use_agent)
+		fuse4fs_load_agent(ff, agent_cwd);
+#endif
 
 	if (fuse_set_signal_handlers(se) != 0) {
 		ret = 6;
@@ -6178,6 +6237,10 @@ out_destroy_session:
 out_free_opts:
 	free(opts.mountpoint);
 out:
+#ifdef FUSE4FS_AGENT
+	if (agent_cwd >= 0)
+		close(agent_cwd);
+#endif
 	return ret;
 }
 
@@ -6277,21 +6340,6 @@ int main(int argc, char *argv[])
 		fctx.ro = 1;
 	}
 
-#ifdef FUSE4FS_AGENT
-	if (!fctx.ro && !fctx.directio && getenv("E2FS_AGENT_CONFIG")) {
-		const char *prompt = getenv("E2FS_AGENT_PROMPT");
-		int status = e2fs_agent_load(fctx.fs, getenv("E2FS_AGENT_CONFIG"),
-					    prompt ? prompt : FUSE4FS_AGENT_PROMPT,
-					    &fctx.agent_policy);
-
-		if (status > 0)
-			log_printf(&fctx, "Allocation Agent policy loaded (window=%u, sequential=%d).\n",
-				   fctx.agent_policy.reuse_window,
-				   fctx.agent_policy.prefer_sequential);
-		else if (status < 0)
-			err_printf(&fctx, "Allocation Agent policy unavailable.\n");
-	}
-#endif
 	err = fuse4fs_mount(&fctx);
 	if (err) {
 		ret = 32;
@@ -6340,6 +6388,9 @@ out:
 	}
 	fuse4fs_mmp_destroy(&fctx);
 	fuse4fs_unmount(&fctx);
+#ifdef FUSE4FS_AGENT
+	e2fs_agent_close(&fctx.agent_policy);
+#endif
 	reset_com_err_hook();
 	err_shortdev = NULL;
 	if (fctx.device)

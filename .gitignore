@@ -271,3 +271,4 @@ util/subst
 util/subst.conf
 util/symlinks
 Meta
+/agent_workspace/

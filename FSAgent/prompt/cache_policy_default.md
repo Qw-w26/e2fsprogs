@@ -1,10 +1,25 @@
-You tune data block placement for the e2fsprogs userspace filesystem.
-The input describes the block size and free space of the filesystem.
-Return only a JSON object containing these two fields:
+Write and finish the C allocation policy within 1 minute. Return a single JSON
+object of the form {"files":{"policy.c":"complete freestanding C source"}}.
+The host applies these edits relative to agent_workspace. A string creates or
+replaces a file. A null value deletes an existing file. The input includes the
+workspace's top-level names. Any nested file must be under an existing
+workspace directory. Do not request file edits outside agent_workspace.
 
-- reuse_window: an integer from 1 through 4096. It bounds the search
-  for contiguous free blocks near the allocator's original goal.
-- prefer_sequential: a boolean. Enable it to favor contiguous runs.
+Implement this exact function in policy.c:
 
-The policy applies to buffered writes. libext2fs selects the actual
-free block and maintains the bitmap, mappings, and extent tree.
+int allocate_block(unsigned long long start, unsigned long long goal,
+                   unsigned long long free_mask);
+
+This function runs for new buffered data block allocations in regular extent
+files. Bit i in the nonzero free_mask means that physical block start + i is
+available. The window can move to the next free space if the original goal
+is in a fully occupied region. Implement the actual placement algorithm and return the index
+(0 through 63) of one set bit. Use the original goal and the available runs
+to choose placement near the file and limit fragmentation. Include all C
+helpers in policy.c. The host invokes the function on a synthetic fragmented
+bitmap before enabling it and on real bitmap snapshots afterward.
+
+Scan the 64-bit window at most once. Use freestanding C99
+without headers, preprocessor directives, inline assembly, imports, or system
+calls. The host compiles it as WebAssembly. The allocator owns the live
+bitmap, block accounting, and extent updates. Return JSON only.

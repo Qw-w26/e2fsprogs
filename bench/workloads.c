@@ -9,6 +9,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#if defined(__linux__) && defined(HAVE_SYS_XATTR_H)
+#include <sys/xattr.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -28,6 +31,32 @@ struct worker {
 	enum operation op;
 	int status;
 };
+
+
+static int read_fallbacks(int mount_fd, unsigned long long *count)
+{
+#if defined(__linux__) && defined(HAVE_SYS_XATTR_H)
+	char text[32], *end;
+	ssize_t size;
+
+	*count = 0;
+	size = fgetxattr(mount_fd, "user.e2fs_agent.fallbacks", text,
+			sizeof(text) - 1);
+	if (size < 0)
+		return errno == ENODATA || errno == ENOTSUP ? 0 : -1;
+	text[size] = '\0';
+	errno = 0;
+	*count = strtoull(text, &end, 10);
+	if (errno || end == text || *end) {
+		errno = EIO;
+		return -1;
+	}
+#else
+	(void)mount_fd;
+	*count = 0;
+#endif
+	return 0;
+}
 
 static double seconds(void)
 {
@@ -111,16 +140,20 @@ static void *run(void *data)
 	return NULL;
 }
 
-static int measure(int dir, enum operation op, const char *name,
+static int measure(int mount_fd, int dir, enum operation op, const char *name,
 		   unsigned int threads, unsigned int operations, bool report)
 {
 	pthread_t ids[MAX_THREADS];
 	struct worker workers[MAX_THREADS];
 	unsigned int started = 0, i;
-	double start = seconds();
+	unsigned long long before, after;
+	double start;
 	double elapsed;
 	int status = 0;
 
+	if (read_fallbacks(mount_fd, &before))
+		return 1;
+	start = seconds();
 	for (i = 0; i < threads; i++) {
 		workers[i] = (struct worker){ dir, i, operations, op, 0 };
 		if (pthread_create(&ids[i], NULL, run, &workers[i])) {
@@ -134,8 +167,12 @@ static int measure(int dir, enum operation op, const char *name,
 			status = 1;
 	}
 	elapsed = seconds() - start;
-	if (!status && report)
-		printf("%s,%u,%.0f\n", name, threads, threads * operations / elapsed);
+	if (!status && report) {
+		if (read_fallbacks(mount_fd, &after))
+			return 1;
+		printf("%s,%u,%.0f,%llu\n", name, threads,
+		       threads * operations / elapsed, after - before);
+	}
 	return status;
 }
 
@@ -144,7 +181,7 @@ int main(int argc, char **argv)
 	static const unsigned int concurrency[] = { 1, 8, 64 };
 	char *path, path_name[64];
 	unsigned int i;
-	int dir, fd, result = 1;
+	int mount_fd, dir, fd, result = 1;
 	size_t length;
 
 	if (argc != 2) {
@@ -156,8 +193,11 @@ int main(int argc, char **argv)
 	if (!path)
 		return 1;
 	snprintf(path, length, "%s/e2fs-workloads.XXXXXX", argv[1]);
-	if (!mkdtemp(path))
+	mount_fd = open(argv[1], O_RDONLY | O_DIRECTORY);
+	if (mount_fd < 0)
 		goto free_path;
+	if (!mkdtemp(path))
+		goto close_mount;
 	dir = open(path, O_RDONLY | O_DIRECTORY);
 	if (dir < 0)
 		goto remove_dir;
@@ -167,21 +207,21 @@ int main(int argc, char **argv)
 	if (close(fd))
 		goto cleanup;
 
-	puts("workload,threads,iops");
-	if (measure(dir, CREATE, "create", 1, FILE_BLOCKS, true) ||
-	    measure(dir, METADATA, "metadata", 1, FILE_BLOCKS, true) ||
-	    measure(dir, SEQUENTIAL_WRITE, "sequential-write", 1, FILE_BLOCKS, true) ||
-	    measure(dir, RANDOM_WRITE, "random-write", 1, 4096, true) ||
-	    measure(dir, SEQUENTIAL_READ, "sequential-read", 1, 4096, true) ||
-	    measure(dir, RANDOM_READ, "random-read", 1, 4096, true) ||
-	    measure(dir, RENAME, "rename", 1, FILE_BLOCKS, true) ||
-	    measure(dir, CREATE, "prepare-remove", 1, FILE_BLOCKS, false) ||
-	    measure(dir, REMOVE, "remove", 1, FILE_BLOCKS, true))
+	puts("workload,threads,iops,fallbacks");
+	if (measure(mount_fd, dir, CREATE, "create", 1, FILE_BLOCKS, true) ||
+	    measure(mount_fd, dir, METADATA, "metadata", 1, FILE_BLOCKS, true) ||
+	    measure(mount_fd, dir, SEQUENTIAL_WRITE, "sequential-write", 1, FILE_BLOCKS, true) ||
+	    measure(mount_fd, dir, RANDOM_WRITE, "random-write", 1, 4096, true) ||
+	    measure(mount_fd, dir, SEQUENTIAL_READ, "sequential-read", 1, 4096, true) ||
+	    measure(mount_fd, dir, RANDOM_READ, "random-read", 1, 4096, true) ||
+	    measure(mount_fd, dir, RENAME, "rename", 1, FILE_BLOCKS, true) ||
+	    measure(mount_fd, dir, CREATE, "prepare-remove", 1, FILE_BLOCKS, false) ||
+	    measure(mount_fd, dir, REMOVE, "remove", 1, FILE_BLOCKS, true))
 		goto cleanup;
 
 	for (i = 0; i < sizeof(concurrency) / sizeof(concurrency[0]); i++) {
-		if (measure(dir, CACHE_WRITE, "cache-write", concurrency[i], 4096, true) ||
-		    measure(dir, CACHE_READ, "cache-read", concurrency[i], 4096, true))
+		if (measure(mount_fd, dir, CACHE_WRITE, "cache-write", concurrency[i], 4096, true) ||
+		    measure(mount_fd, dir, CACHE_READ, "cache-read", concurrency[i], 4096, true))
 			goto cleanup;
 	}
 	result = 0;
@@ -197,6 +237,8 @@ cleanup:
 remove_dir:
 	if (rmdir(path))
 		result = 1;
+close_mount:
+	close(mount_fd);
 free_path:
 	free(path);
 	return result;

@@ -6,6 +6,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__) && defined(HAVE_SYS_XATTR_H)
+#include <sys/xattr.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -13,6 +16,32 @@
 #define BLOCKS 256U
 #define BATCH_SIZE 16U
 #define MAX_BATCHES 4096U
+
+
+static int read_fallbacks(int mount_fd, unsigned long long *count)
+{
+#if defined(__linux__) && defined(HAVE_SYS_XATTR_H)
+	char text[32], *end;
+	ssize_t size;
+
+	*count = 0;
+	size = fgetxattr(mount_fd, "user.e2fs_agent.fallbacks", text,
+			sizeof(text) - 1);
+	if (size < 0)
+		return errno == ENODATA || errno == ENOTSUP ? 0 : -1;
+	text[size] = '\0';
+	errno = 0;
+	*count = strtoull(text, &end, 10);
+	if (errno || end == text || *end) {
+		errno = EIO;
+		return -1;
+	}
+#else
+	(void)mount_fd;
+	*count = 0;
+#endif
+	return 0;
+}
 
 static uint64_t now_ns(void)
 {
@@ -78,6 +107,7 @@ static int workload(const char *directory, unsigned int mode,
 		    unsigned int batches, const char *name)
 {
 	uint64_t samples[MAX_BATCHES], elapsed = 0;
+	unsigned long long before, after;
 	unsigned char expected[BLOCKS] = { 0 }, data[BLOCK_SIZE] = { 0 };
 	unsigned int batch, i, block;
 	int dir, fd = -1, result = -1;
@@ -86,6 +116,8 @@ static int workload(const char *directory, unsigned int mode,
 	dir = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	if (dir < 0)
 		return -1;
+	if (read_fallbacks(dir, &before))
+		goto close_dir;
 	fd = openat(dir, file, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
 	if (fd < 0)
 		goto close_dir;
@@ -129,13 +161,21 @@ static int workload(const char *directory, unsigned int mode,
 		    verify_block(fd, block, expected[block]))
 			goto out;
 
+	if (close(fd)) {
+		fd = -1;
+		goto out;
+	}
+	fd = -1;
+	if (read_fallbacks(dir, &after))
+		goto out;
 	qsort(samples, batches, sizeof(*samples), compare_ns);
-	printf("%s,%u,%.3f,%.6f\n", name, batches,
+	printf("%s,%u,%.3f,%.6f,%llu\n", name, batches,
 	       batches * BATCH_SIZE * BLOCK_SIZE * 1000.0 / elapsed,
-	       samples[(99 * batches + 99) / 100 - 1] / 1000000.0);
+	       samples[(99 * batches + 99) / 100 - 1] / 1000000.0,
+	       after - before);
 	result = 0;
 out:
-	if (close(fd))
+	if (fd >= 0 && close(fd))
 		result = -1;
 	if (unlinkat(dir, file, 0))
 		result = -1;
