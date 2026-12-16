@@ -78,9 +78,9 @@ agent_objects = agent_cache_manager.o agent_config.o agent_transport.o \
 	agent_validate.o agent_smoke.o
 FUSE4FS_OBJS += $(agent_objects)
 
-fuse4fs.o: $(agent_dir)/agent_cache_manager.h
+fuse4fs.o: $(agent_dir)/agent_cache_manager.h $(srcdir)/Makefile.in
 fuse4fs.o: CFLAGS += $(agent_cflags) -DFUSE4FS_AGENT \
-	-DFUSE4FS_AGENT_PROMPT='"$(abspath $(top_srcdir)/FSAgent/prompt/cache_policy_default.md)"' \
+	-DFUSE4FS_AGENT_PROMPT='"$(abspath $(top_srcdir)/FSAgent/prompt/system.md)"' \
 	-DFUSE4FS_AGENT_WORKSPACE='"$(abspath $(top_srcdir)/agent_workspace)"'
 
 agent_cache_manager.o: $(agent_dir)/agent_cache_manager.c \
