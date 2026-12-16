@@ -12,7 +12,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define BLOCK_SIZE 4096U
+#include "bench.h"
 #define BLOCKS 256U
 #define BATCH_SIZE 16U
 #define MAX_BATCHES 4096U
@@ -62,39 +62,13 @@ static int compare_ns(const void *left, const void *right)
 	return (a > b) - (a < b);
 }
 
-static int block_io(int fd, unsigned int block, unsigned char *data,
-		    int write_op)
-{
-	size_t done = 0;
-	off_t offset = (off_t)block * BLOCK_SIZE;
-
-	while (done < BLOCK_SIZE) {
-		ssize_t result;
-
-		if (write_op)
-			result = pwrite(fd, data + done, BLOCK_SIZE - done,
-					offset + done);
-		else
-			result = pread(fd, data + done, BLOCK_SIZE - done,
-				       offset + done);
-		if (result < 0 && errno == EINTR)
-			continue;
-		if (result <= 0) {
-			if (!result)
-				errno = EIO;
-			return -1;
-		}
-		done += result;
-	}
-	return 0;
-}
-
 static int verify_block(int fd, unsigned int block, unsigned char value)
 {
-	unsigned char data[BLOCK_SIZE], expected[BLOCK_SIZE];
+	unsigned char data[BENCH_BLOCK_SIZE], expected[BENCH_BLOCK_SIZE];
 
 	memset(expected, value, sizeof(expected));
-	if (block_io(fd, block, data, 0))
+	if (bench_transfer(fd, (off_t)block * BENCH_BLOCK_SIZE,
+			   data, sizeof(data), false))
 		return -1;
 	if (memcmp(data, expected, sizeof(data))) {
 		errno = EIO;
@@ -108,7 +82,7 @@ static int workload(const char *directory, unsigned int mode,
 {
 	uint64_t samples[MAX_BATCHES], elapsed = 0;
 	unsigned long long before, after;
-	unsigned char expected[BLOCKS] = { 0 }, data[BLOCK_SIZE] = { 0 };
+	unsigned char expected[BLOCKS] = { 0 }, data[BENCH_BLOCK_SIZE] = { 0 };
 	unsigned int batch, i, block;
 	int dir, fd = -1, result = -1;
 	const char *file = "e2fsprogs-agent-bench";
@@ -125,7 +99,9 @@ static int workload(const char *directory, unsigned int mode,
 	/* Populate only the read set so the mixed writes exercise allocation. */
 	if (mode == 2)
 		for (block = 0; block < 16; block++)
-			if (block_io(fd, block, data, 1))
+			if (bench_transfer(fd,
+					   (off_t)block * BENCH_BLOCK_SIZE,
+					   data, sizeof(data), true))
 				goto out;
 
 	for (batch = 0; batch < batches; batch++) {
@@ -148,7 +124,9 @@ static int workload(const char *directory, unsigned int mode,
 				block = 16 + (index * 109 + batch) % (BLOCKS - 16);
 			expected[block] = index % 251 + 1;
 			memset(data, expected[block], sizeof(data));
-			if (block_io(fd, block, data, 1))
+			if (bench_transfer(fd,
+					   (off_t)block * BENCH_BLOCK_SIZE,
+					   data, sizeof(data), true))
 				goto out;
 		}
 		samples[batch] = now_ns() - start;
@@ -170,7 +148,7 @@ static int workload(const char *directory, unsigned int mode,
 		goto out;
 	qsort(samples, batches, sizeof(*samples), compare_ns);
 	printf("%s,%u,%.3f,%.6f,%llu\n", name, batches,
-	       batches * BATCH_SIZE * BLOCK_SIZE * 1000.0 / elapsed,
+	       batches * BATCH_SIZE * BENCH_BLOCK_SIZE * 1000.0 / elapsed,
 	       samples[(99 * batches + 99) / 100 - 1] / 1000000.0,
 	       after - before);
 	result = 0;

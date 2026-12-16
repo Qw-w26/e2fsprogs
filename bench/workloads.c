@@ -15,23 +15,25 @@
 #include <time.h>
 #include <unistd.h>
 
-#define BLOCK_SIZE 4096
+#include "bench.h"
+
 #define FILE_BLOCKS 256
 #define MAX_THREADS 64
 
 enum operation {
 	CREATE, METADATA, SEQUENTIAL_READ, RANDOM_READ, SEQUENTIAL_WRITE,
-	RANDOM_WRITE, RENAME, REMOVE, CACHE_READ, CACHE_WRITE
+	RANDOM_WRITE, RENAME, REMOVE, CACHE_READ, CACHE_WRITE,
+	NAMESPACE, CONTENTION, AGENT_REPLACE, CONTIGUOUS, SPARSE
 };
 
 struct worker {
+	const char *path;
 	int dir;
 	unsigned int id;
 	unsigned int operations;
 	enum operation op;
 	int status;
 };
-
 
 static int read_fallbacks(int mount_fd, unsigned long long *count)
 {
@@ -67,6 +69,28 @@ static double seconds(void)
 	return now.tv_sec + now.tv_nsec / 1e9;
 }
 
+static int namespace_operation(int parent, const char *name)
+{
+	int dir, fd, status = -1;
+
+	if (mkdirat(parent, name, 0700))
+		return -1;
+	dir = openat(parent, name, O_RDONLY | O_DIRECTORY);
+	if (dir < 0)
+		goto out;
+	fd = openat(dir, "same", O_WRONLY | O_CREAT | O_EXCL, 0600);
+	if (fd >= 0) {
+		status = close(fd);
+		if (unlinkat(dir, "same", 0))
+			status = -1;
+	}
+	close(dir);
+out:
+	if (unlinkat(parent, name, AT_REMOVEDIR))
+		status = -1;
+	return status;
+}
+
 static int file_operation(const struct worker *worker, unsigned int index)
 {
 	char path[48], new_path[48];
@@ -77,6 +101,8 @@ static int file_operation(const struct worker *worker, unsigned int index)
 	snprintf(new_path, sizeof(new_path), "%u-%u-renamed", worker->id,
 		 index % FILE_BLOCKS);
 	switch (worker->op) {
+	case NAMESPACE:
+		return namespace_operation(worker->dir, path);
 	case CREATE:
 		fd = openat(worker->dir, path, O_WRONLY | O_CREAT | O_EXCL, 0600);
 		if (fd < 0)
@@ -96,24 +122,35 @@ static int file_operation(const struct worker *worker, unsigned int index)
 static void *run(void *data)
 {
 	struct worker *worker = data;
-	unsigned char block[BLOCK_SIZE];
+	unsigned char block[BENCH_BLOCK_SIZE];
 	bool write_op = worker->op == SEQUENTIAL_WRITE ||
-			worker->op == RANDOM_WRITE || worker->op == CACHE_WRITE;
+			worker->op == RANDOM_WRITE || worker->op == CACHE_WRITE ||
+			worker->op == CONTENTION;
 	bool random = worker->op == RANDOM_READ || worker->op == RANDOM_WRITE;
 	unsigned int i, block_nr;
-	ssize_t count;
 	off_t offset;
 	int fd;
 
-	if (worker->op == CREATE || worker->op == METADATA ||
-	    worker->op == RENAME || worker->op == REMOVE) {
+	if (worker->op == AGENT_REPLACE) {
+		worker->status = bench_replace(worker->path, worker->id,
+					       worker->operations);
+		return NULL;
+	}
+	if (worker->op == CONTIGUOUS || worker->op == SPARSE) {
+		worker->status = bench_layout(worker->dir, worker->operations,
+					      worker->op == SPARSE);
+		return NULL;
+	}
+	if (worker->op == NAMESPACE || worker->op == CREATE ||
+	    worker->op == METADATA || worker->op == RENAME ||
+	    worker->op == REMOVE) {
 		for (i = 0; i < worker->operations; i++)
 			if (file_operation(worker, i))
 				worker->status = 1;
 		return NULL;
 	}
 
-	/* Use a shared file with nonoverlapping offsets for concurrent I/O. */
+	/* Only the contention workload shares offsets among workers. */
 	fd = openat(worker->dir, "data", write_op ? O_WRONLY : O_RDONLY);
 	if (fd < 0) {
 		worker->status = 1;
@@ -122,14 +159,11 @@ static void *run(void *data)
 	memset(block, worker->id + 1, sizeof(block));
 	for (i = 0; i < worker->operations; i++) {
 		block_nr = (random ? i * 109U : i) % FILE_BLOCKS;
-		offset = (off_t)(worker->id * FILE_BLOCKS + block_nr) * BLOCK_SIZE;
-		do {
-			if (write_op)
-				count = pwrite(fd, block, sizeof(block), offset);
-			else
-				count = pread(fd, block, sizeof(block), offset);
-		} while (count < 0 && errno == EINTR);
-		if (count != (ssize_t)sizeof(block) ||
+		offset = (off_t)(worker->id * FILE_BLOCKS + block_nr) *
+			 BENCH_BLOCK_SIZE;
+		if (worker->op == CONTENTION)
+			offset = 0;
+		if (bench_transfer(fd, offset, block, sizeof(block), write_op) ||
 		    (!write_op && block[0] != worker->id + 1)) {
 			worker->status = 1;
 			break;
@@ -141,7 +175,8 @@ static void *run(void *data)
 }
 
 static int measure(int mount_fd, int dir, enum operation op, const char *name,
-		   unsigned int threads, unsigned int operations, bool report)
+		   unsigned int threads, unsigned int operations, bool report,
+		   const char *path)
 {
 	pthread_t ids[MAX_THREADS];
 	struct worker workers[MAX_THREADS];
@@ -151,11 +186,11 @@ static int measure(int mount_fd, int dir, enum operation op, const char *name,
 	double elapsed;
 	int status = 0;
 
-	if (read_fallbacks(mount_fd, &before))
+	if (report && read_fallbacks(mount_fd, &before))
 		return 1;
 	start = seconds();
 	for (i = 0; i < threads; i++) {
-		workers[i] = (struct worker){ dir, i, operations, op, 0 };
+		workers[i] = (struct worker){ path, dir, i, operations, op, 0 };
 		if (pthread_create(&ids[i], NULL, run, &workers[i])) {
 			status = 1;
 			break;
@@ -176,6 +211,30 @@ static int measure(int mount_fd, int dir, enum operation op, const char *name,
 	return status;
 }
 
+static int extra_workloads(int mount_fd, int dir, const char *path, bool smoke)
+{
+	static const unsigned int concurrency[] = { 1, 8, 64 };
+	unsigned int i, operations = smoke ? 4 : FILE_BLOCKS;
+	unsigned int levels = smoke ? 2 :
+			      sizeof(concurrency) / sizeof(concurrency[0]);
+
+	if (measure(mount_fd, dir, NAMESPACE, "namespace", 1, operations,
+		    true, path) ||
+	    measure(mount_fd, dir, CONTIGUOUS, "contiguous-write-read", 1,
+		    operations, true, path) ||
+	    measure(mount_fd, dir, SPARSE, "sparse-write-read", 1, operations,
+		    true, path) ||
+	    measure(mount_fd, dir, CONTENTION, "same-block-write", 8, operations,
+		    true, path))
+		return 1;
+
+	for (i = 0; i < levels; i++)
+		if (measure(mount_fd, dir, AGENT_REPLACE, "agent-replace",
+			    concurrency[i], operations, true, path))
+			return 1;
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	static const unsigned int concurrency[] = { 1, 8, 64 };
@@ -183,9 +242,10 @@ int main(int argc, char **argv)
 	unsigned int i;
 	int mount_fd, dir, fd, result = 1;
 	size_t length;
+	bool smoke = argc == 3 && !strcmp(argv[2], "--smoke");
 
-	if (argc != 2) {
-		fprintf(stderr, "Usage: %s DIRECTORY\n", argv[0]);
+	if (argc != 2 && !smoke) {
+		fprintf(stderr, "Usage: %s DIRECTORY [--smoke]\n", argv[0]);
 		return 2;
 	}
 	length = strlen(argv[1]) + sizeof("/e2fs-workloads.XXXXXX");
@@ -208,23 +268,27 @@ int main(int argc, char **argv)
 		goto cleanup;
 
 	puts("workload,threads,iops,fallbacks");
-	if (measure(mount_fd, dir, CREATE, "create", 1, FILE_BLOCKS, true) ||
-	    measure(mount_fd, dir, METADATA, "metadata", 1, FILE_BLOCKS, true) ||
-	    measure(mount_fd, dir, SEQUENTIAL_WRITE, "sequential-write", 1, FILE_BLOCKS, true) ||
-	    measure(mount_fd, dir, RANDOM_WRITE, "random-write", 1, 4096, true) ||
-	    measure(mount_fd, dir, SEQUENTIAL_READ, "sequential-read", 1, 4096, true) ||
-	    measure(mount_fd, dir, RANDOM_READ, "random-read", 1, 4096, true) ||
-	    measure(mount_fd, dir, RENAME, "rename", 1, FILE_BLOCKS, true) ||
-	    measure(mount_fd, dir, CREATE, "prepare-remove", 1, FILE_BLOCKS, false) ||
-	    measure(mount_fd, dir, REMOVE, "remove", 1, FILE_BLOCKS, true))
+	if (smoke) {
+		result = extra_workloads(mount_fd, dir, path, true);
+		goto cleanup;
+	}
+	if (measure(mount_fd, dir, CREATE, "create", 1, FILE_BLOCKS, true, path) ||
+	    measure(mount_fd, dir, METADATA, "metadata", 1, FILE_BLOCKS, true, path) ||
+	    measure(mount_fd, dir, SEQUENTIAL_WRITE, "sequential-write", 1, FILE_BLOCKS, true, path) ||
+	    measure(mount_fd, dir, RANDOM_WRITE, "random-write", 1, 4096, true, path) ||
+	    measure(mount_fd, dir, SEQUENTIAL_READ, "sequential-read", 1, 4096, true, path) ||
+	    measure(mount_fd, dir, RANDOM_READ, "random-read", 1, 4096, true, path) ||
+	    measure(mount_fd, dir, RENAME, "rename", 1, FILE_BLOCKS, true, path) ||
+	    measure(mount_fd, dir, CREATE, "prepare-remove", 1, FILE_BLOCKS, false, path) ||
+	    measure(mount_fd, dir, REMOVE, "remove", 1, FILE_BLOCKS, true, path))
 		goto cleanup;
 
 	for (i = 0; i < sizeof(concurrency) / sizeof(concurrency[0]); i++) {
-		if (measure(mount_fd, dir, CACHE_WRITE, "cache-write", concurrency[i], 4096, true) ||
-		    measure(mount_fd, dir, CACHE_READ, "cache-read", concurrency[i], 4096, true))
+		if (measure(mount_fd, dir, CACHE_WRITE, "cache-write", concurrency[i], 4096, true, path) ||
+		    measure(mount_fd, dir, CACHE_READ, "cache-read", concurrency[i], 4096, true, path))
 			goto cleanup;
 	}
-	result = 0;
+	result = extra_workloads(mount_fd, dir, path, false);
 cleanup:
 	unlinkat(dir, "data", 0);
 	for (i = 0; i < FILE_BLOCKS; i++) {
