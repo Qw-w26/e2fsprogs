@@ -13,9 +13,26 @@
 
 struct e2fs_agent_runtime;
 
+struct e2fs_agent_observation {
+	blk64_t start;
+	blk64_t goal;
+	uint64_t free_mask;
+	uint64_t adjacent;
+	unsigned int remaining;
+	unsigned int recent;
+};
+
 struct e2fs_agent_policy {
 	struct e2fs_agent_runtime *runtime;
 	uint64_t fallbacks;
+	uint64_t decisions;
+	uint64_t changed;
+	uint64_t elapsed_ns;
+	blk64_t write_end;
+	ext2_ino_t write_ino;
+	unsigned int write_allocations;
+	unsigned int recent_x8;
+	bool debug;
 	bool enabled;
 	bool active;
 };
@@ -26,8 +43,11 @@ int e2fs_agent_load(ext2_filsys fs, const char *config_path,
 int e2fs_agent_validate(const char *workspace, const char *source, size_t length,
 			struct e2fs_agent_policy *policy);
 int e2fs_agent_smoke(struct e2fs_agent_policy *policy, int expect_fallback);
-int e2fs_agent_choose(struct e2fs_agent_runtime *runtime, blk64_t start,
-		      blk64_t goal, uint64_t free_mask);
+bool e2fs_agent_plans(struct e2fs_agent_runtime *runtime);
+int e2fs_agent_choose(struct e2fs_agent_runtime *runtime,
+		      const struct e2fs_agent_observation *observation,
+		      unsigned int *prediction);
+void e2fs_agent_finish_write(struct e2fs_agent_policy *policy);
 void e2fs_agent_close(struct e2fs_agent_policy *policy);
 errcode_t e2fs_agent_allocate(ext2_filsys fs, blk64_t goal, blk64_t *block,
 			      struct blk_alloc_ctx *ctx,

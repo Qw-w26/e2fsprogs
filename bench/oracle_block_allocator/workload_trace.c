@@ -29,7 +29,7 @@ static unsigned char pattern(unsigned int id, uint64_t offset)
 }
 
 static int operation(int dir, char op, unsigned int id, uint64_t start,
-		     unsigned int count, unsigned char *buffer)
+		     unsigned int count, unsigned char *buffer, int timestamps)
 {
 	char name[32];
 	uint64_t before, elapsed, offset = start * BLOCK_SIZE;
@@ -84,8 +84,11 @@ static int operation(int dir, char op, unsigned int id, uint64_t start,
 				errno = EILSEQ;
 				return -1;
 			}
-	printf("%c,%u,%" PRIu64 ",%u,%zu,%" PRIu64 "\n",
+	printf("%c,%u,%" PRIu64 ",%u,%zu,%" PRIu64,
 	       op, id, start, count, size, elapsed);
+	if (timestamps)
+		printf(",%" PRIu64, before);
+	putchar('\n');
 	return fflush(stdout);
 }
 
@@ -98,8 +101,8 @@ int main(int argc, char **argv)
 	unsigned int id, count;
 	int dir, fields, status = 1;
 
-	if (argc != 2) {
-		fprintf(stderr, "Usage: %s DIRECTORY < TRACE\n", argv[0]);
+	if (argc != 2 && (argc != 3 || strcmp(argv[2], "--timestamps"))) {
+		fprintf(stderr, "Usage: %s DIRECTORY [--timestamps] < TRACE\n", argv[0]);
 		return 1;
 	}
 	dir = open(argv[1], O_DIRECTORY | O_RDONLY);
@@ -124,7 +127,7 @@ int main(int argc, char **argv)
 			fprintf(stderr, "Invalid trace operation: %s", line);
 			goto out;
 		}
-		if (operation(dir, op, id, start, count, buffer) < 0) {
+		if (operation(dir, op, id, start, count, buffer, argc == 3) < 0) {
 			fprintf(stderr, "Trace operation %s", line);
 			perror("replay");
 			goto out;

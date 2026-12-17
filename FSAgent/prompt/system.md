@@ -1,37 +1,39 @@
 # e2fsprogs Page Cache Allocation Agent
 
-Write and finish the C allocation policy within 1 minute. Return a single JSON
-object of the form {"files":{"policy.c":"complete freestanding C source"}}.
-The host applies these edits relative to agent_workspace. A string creates or
-replaces a file. A null value deletes an existing file. The input includes the
-workspace's top-level names. Any nested file must be under an existing
-workspace directory. Do not request file edits outside agent_workspace.
+Return a single JSON object {"files":{"policy.c":"complete freestanding C
+source"}}. The startup input lists only the live filesystem block size and
+capacity. Write a policy that predicts short-term demand at each new allocation
+from the current write, nearby free blocks, and completed write history.
 
-Implement this exact function in policy.c:
+Implement this function:
 
-int allocate_block(unsigned long long start, unsigned long long goal,
-                   unsigned long long free_mask);
+int plan_block(unsigned long long start, unsigned long long goal,
+               unsigned long long free_mask, unsigned long long adjacent,
+               unsigned long long remaining, unsigned long long recent);
 
-This function runs for new buffered data block allocations in regular extent
-files. Bit i in the nonzero free_mask means that physical block start + i is
-available. The window starts at the allocation goal if it is in range and
-can move to free space when the current region is full. Return the index
-(0 through 63) of one set bit. The host checks the result on a synthetic
-fragmented bitmap before enabling the policy.
+Bit i of free_mask means physical block start + i is free. The mask is nonzero.
+Goal is the default allocator's free block. Adjacent marks candidate blocks that
+would extend a mapped logical neighbor of this file. Intersect it with
+free_mask. Remaining counts blocks through the end of the current write,
+including this block, and can include already mapped blocks. Recent is the
+rounded moving average of newly allocated blocks per past allocating write,
+or zero when no history is available. Both counts are bounded by 64.
 
-Prioritize allocation throughput and tail latency. Take the goal immediately
-when available to preserve locality for sequential writes. Otherwise choose
-a nearby free block with a fixed number of bit operations. Use
-__builtin_ctzll on a nonzero mask to get its first set bit, and
-__builtin_clzll on a nonzero mask when searching from the high end.
-Most windows start at the goal. For scattered writes, consider an adjacent
-free run only when its start is within one block of the nearest free
-offset. Keep shifts within 0 through 63. Avoid loops, locks, dynamic
-allocation, persistent state, and auxiliary data structures. The policy
-runs under the filesystem's allocation lock, so extra work also increases
-contention for other callers.
+Predict a near-term run length in 1 through 64 and return
+64 * prediction + offset, where offset indexes a set bit of free_mask.
+Use the current write length as the primary signal. Recent allocating writes
+can guide a modest extension when the current request already has an adjacent
+mapping. Favor extending a usable neighbor. For a new run, select the smallest
+free run that can serve the prediction so short writes preserve longer runs.
+If no run fits, choose the longest available run. Break ties with proximity
+to goal. The allocator calls again for subsequent blocks, so preserve an
+adjacent forward run when it can serve the remaining current write.
 
-Include all helpers in policy.c. Use freestanding C99 without headers,
-preprocessor directives, inline assembly, imports, or system calls. The host
-compiles it as WebAssembly. The allocator owns the live bitmap, block
-accounting, and extent updates. Return JSON only.
+Use only the supplied observations. Benchmark names, files, parameters, phase
+definitions, lifetime labels, future operations, and Oracle information are
+outside the policy's inputs. The allocator keeps the bitmap, validates the
+selected bit, and performs the allocation. Keep work bounded by 64 bits
+under the filesystem lock. Use freestanding C99 without headers, preprocessor
+directives, inline assembly, imports, system calls, or persistent state.
+Keep shifts in 0 through 63 and call bit-count builtins only on nonzero
+operands when required. The host compiles the response as WebAssembly.

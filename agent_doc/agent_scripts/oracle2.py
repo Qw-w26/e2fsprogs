@@ -53,7 +53,7 @@ def read_csv(path):
         return [{**row, "case": int(row["case"])} for row in csv.DictReader(stream)]
 
 
-def fixture(build, image, peak, layout):
+def fixture(build, image, peak, layout, runs=None, gap=None):
     with image.open("wb") as stream:
         stream.truncate(4 * 1024 * 1024)
     run(build / "misc/mke2fs", "-q", "-F", "-t", "ext4", "-b", str(BLOCK),
@@ -71,7 +71,7 @@ def fixture(build, image, peak, layout):
         raise RuntimeError("could not allocate the fixture reservation")
     # Split the available blocks into runs separated by allocated guard blocks.
     target = peak + 8
-    widths = {0: [target], 1: [7, 5, 9], 2: [2, 3, 2, 4]}[layout]
+    widths = runs or {0: [target], 1: [7, 5, 9], 2: [2, 3, 2, 4]}[layout]
     commands = []
     expected = []
     position = 96
@@ -80,14 +80,14 @@ def fixture(build, image, peak, layout):
         commands.append(f"punch /reserve {position} {position + width - 1}")
         expected.extend(mapping[position:position + width])
         target -= width
-        position += width + 13 + layout * 7
+        position += width + (gap if gap is not None else 13 + layout * 7)
     run(debugfs, "-w", "-f", "-", image, input="\n".join(commands) + "\n",
         stderr=subprocess.STDOUT)
     actual = list(map(int, run(metrics, "free", image).split()))
     # Punching can allocate a metadata block for the reservation's extent tree.
     if len(actual) < peak or not set(actual).issubset(expected):
         raise RuntimeError("fixture free bitmap differs from the design")
-    if layout == 0 and (len(actual) != len(expected) or
+    if runs is None and layout == 0 and (len(actual) != len(expected) or
                         actual[-1] - actual[0] + 1 != len(actual)):
         raise RuntimeError("contiguous fixture is fragmented")
     run(build / "e2fsck/e2fsck", "-fn", image, stderr=subprocess.STDOUT)
@@ -111,14 +111,14 @@ def workload(size, count, order, growth):
     return trace
 
 
-def optimize(trace, free, costs, limit):
+def optimize(trace, free, costs, limit, priority="io", long_lived=()):
     model = cp_model.CpModel()
     locations = {}
     active = defaultdict(dict)
     breaks = {}
     charges = Counter()
     spans = []
-    requests = Counter()
+    primary_spans = []
     domain = cp_model.Domain.from_values(free)
     # Every block retains its address through overwrites until its file is deleted.
     for op, file, *extent in trace:
@@ -133,7 +133,6 @@ def optimize(trace, free, costs, limit):
                     active[file][block] = locations[key]
             if op == "w":
                 model.add_all_different([x for blocks in active.values() for x in blocks.values()])
-            requests[op] += 1
             for block in range(start, start + length - 1):
                 key = file, block
                 if key not in breaks:
@@ -153,11 +152,17 @@ def optimize(trace, free, costs, limit):
             model.add_max_equality(high, blocks)
             model.add(span == high - low + 1)
             spans.append(span)
+            if priority == "span" or (priority == "lifetime" and file in long_lived):
+                primary_spans.append(span)
 
     # Request latency is primary, and total per-file span breaks ties.
     weight = len(spans) * (free[-1] - free[0] + 1) + 1
     cost = sum(charges[key] * var for key, var in breaks.items())
-    model.minimize(weight * cost + sum(spans))
+    if priority == "io":
+        model.minimize(weight * cost + sum(spans))
+    else:
+        upper_io = sum(charges.values())
+        model.minimize((1 + upper_io) * sum(primary_spans) + cost)
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = limit
     solver.parameters.num_search_workers = 8

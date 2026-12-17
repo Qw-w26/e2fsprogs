@@ -3919,6 +3919,13 @@ static void op_write(fuse_req_t req, fuse_ino_t fino EXT2FS_ATTR((unused)),
 		goto out2;
 	}
 
+#ifdef FUSE4FS_AGENT
+	if (ff->agent_policy.active) {
+		ff->agent_policy.write_ino = fh->ino;
+		ff->agent_policy.write_end =
+			ext2fs_div64_ceil((uint64_t)offset + len, fs->blocksize);
+	}
+#endif
 	err = ext2fs_file_write(efp, buf, len, &got);
 	if (err) {
 		ret = translate_error(fs, fh->ino, err);
@@ -3934,6 +3941,9 @@ static void op_write(fuse_req_t req, fuse_ino_t fino EXT2FS_ATTR((unused)),
 
 out2:
 	err = ext2fs_file_close(efp);
+#ifdef FUSE4FS_AGENT
+	e2fs_agent_finish_write(&ff->agent_policy);
+#endif
 	if (ret)
 		goto out;
 	if (err) {
@@ -4162,11 +4172,20 @@ static void op_getxattr(fuse_req_t req, fuse_ino_t fino, const char *key,
 	FUSE4FS_CONVERT_FINO(req, &ino, fino);
 	fs = fuse4fs_start(ff);
 #ifdef FUSE4FS_AGENT
-	if (ino == EXT2_ROOT_INO && !strcmp(key, E2FS_AGENT_FALLBACK_XATTR)) {
-		char count[32];
+	if (ino == EXT2_ROOT_INO &&
+	    (!strcmp(key, E2FS_AGENT_FALLBACK_XATTR) ||
+	     !strcmp(key, "user.e2fs_agent.stats"))) {
+		char count[96];
 
-		plen = snprintf(count, sizeof(count), "%" PRIu64,
-				ff->agent_policy.fallbacks);
+		if (!strcmp(key, E2FS_AGENT_FALLBACK_XATTR))
+			plen = snprintf(count, sizeof(count), "%" PRIu64,
+					ff->agent_policy.fallbacks);
+		else
+			plen = snprintf(count, sizeof(count),
+					"%" PRIu64 ",%" PRIu64 ",%" PRIu64,
+					ff->agent_policy.decisions,
+					ff->agent_policy.changed,
+					ff->agent_policy.elapsed_ns);
 		fuse4fs_finish(ff, 0);
 		if (!len)
 			fuse_reply_xattr(req, plen);
@@ -6108,6 +6127,7 @@ static void fuse4fs_load_agent(struct fuse4fs *ff, int cwd)
 	const char *prompt = getenv("E2FS_AGENT_PROMPT");
 	int status = -1;
 
+	ff->agent_policy.debug = ff->debug;
 	if (cwd >= 0 && !fchdir(cwd)) {
 		status = e2fs_agent_load(ff->fs, config,
 					prompt ? prompt : FUSE4FS_AGENT_PROMPT,

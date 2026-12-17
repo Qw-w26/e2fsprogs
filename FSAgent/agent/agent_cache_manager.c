@@ -1,12 +1,13 @@
 #include "config.h"
 
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "agent_cache_manager.h"
@@ -104,30 +105,6 @@ static int edit_file(int workspace, const char *path, struct json_object *file)
 	return status;
 }
 
-static struct json_object *list_files(int workspace)
-{
-	struct json_object *files = json_object_new_array();
-	struct dirent *entry;
-	int fd = dup(workspace);
-	DIR *dir;
-
-	if (fd < 0)
-		return files;
-	dir = fdopendir(fd);
-	if (!dir) {
-		close(fd);
-		return files;
-	}
-	while (files && json_object_array_length(files) < MAX_WORKSPACE_EDITS &&
-	       (entry = readdir(dir))) {
-		if (valid_path(entry->d_name))
-			json_object_array_add(files,
-					      json_object_new_string(entry->d_name));
-	}
-	closedir(dir);
-	return files;
-}
-
 static int apply_edits(int workspace, struct json_object *files)
 {
 	json_object_object_foreach(files, path, file) {
@@ -176,7 +153,9 @@ int e2fs_agent_load(ext2_filsys fs, const char *config_path,
 			       json_object_new_uint64(ext2fs_blocks_count(fs->super)));
 	json_object_object_add(input, "free_blocks",
 			       json_object_new_uint64(ext2fs_free_blocks_count(fs->super)));
-	json_object_object_add(input, "workspace_entries", list_files(dir));
+	if (policy->debug)
+		fprintf(stderr, "allocation_agent_start input=%s\n",
+			json_object_to_json_string_ext(input, JSON_C_TO_STRING_PLAIN));
 	answer = agent_request(&config, prompt_path, input);
 	if (!json_object_is_type(answer, json_type_object) ||
 	    json_object_object_length(answer) != 1 ||
@@ -191,6 +170,9 @@ int e2fs_agent_load(ext2_filsys fs, const char *config_path,
 	if (e2fs_agent_validate(workspace, json_object_get_string(source),
 				json_object_get_string_len(source), policy))
 		goto out;
+	if (policy->debug)
+		fprintf(stderr, "allocation_agent_policy output=%s\n",
+			json_object_to_json_string_ext(source, JSON_C_TO_STRING_PLAIN));
 	status = 1;
 
 out:
@@ -224,14 +206,92 @@ static errcode_t read_free_mask(ext2fs_block_bitmap map, blk64_t start,
 	return 0;
 }
 
+static uint64_t monotonic_ns(void)
+{
+	struct timespec ts;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &ts))
+		return 0;
+	return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+void e2fs_agent_finish_write(struct e2fs_agent_policy *policy)
+{
+	unsigned int sample = policy->write_allocations;
+
+	policy->write_ino = 0;
+	policy->write_allocations = 0;
+	if (!sample)
+		return;
+	if (sample > E2FS_AGENT_WINDOW)
+		sample = E2FS_AGENT_WINDOW;
+	policy->recent_x8 = policy->recent_x8 ?
+		(3 * policy->recent_x8 + 8 * sample + 2) / 4 : 8 * sample;
+}
+
+static errcode_t observe(ext2_filsys fs, blk64_t goal, blk64_t baseline,
+			 struct blk_alloc_ctx *ctx,
+			 struct e2fs_agent_policy *policy,
+			 struct e2fs_agent_observation *obs)
+{
+	blk64_t first = fs->super->s_first_data_block;
+	blk64_t total = ext2fs_blocks_count(fs->super), right = 0, left = 0;
+	blk64_t nblocks = ext2fs_div64_ceil(EXT2_I_SIZE(ctx->inode),
+					   fs->blocksize);
+	blk64_t remaining = 1;
+
+	obs->start = baseline;
+	obs->goal = goal;
+	obs->remaining = 1;
+	if (!e2fs_agent_plans(policy->runtime)) {
+		obs->start = goal >= first && goal < total ? goal : first;
+		if (baseline < obs->start ||
+		    baseline - obs->start >= E2FS_AGENT_WINDOW)
+			obs->start = baseline;
+		goto read_mask;
+	}
+
+	obs->goal = baseline;
+	if (ctx->lblk && goal && goal < total - 1)
+		left = goal + 1;
+	if (ctx->lblk + 1 < nblocks &&
+	    (!left || ext2fs_test_block_bitmap2(fs->block_map, left)) &&
+	    !ext2fs_bmap2(fs, ctx->ino, ctx->inode, NULL, 0, ctx->lblk + 1,
+			  NULL, &right) && right > first)
+		right--;
+	else
+		right = 0;
+
+	/* Search backwards too, while keeping the default inside the window. */
+	if (right && right < baseline && baseline - right < E2FS_AGENT_WINDOW)
+		obs->start = right;
+	else if (baseline - first > 8)
+		obs->start = baseline - 8;
+	else
+		obs->start = first;
+	if (left && left >= obs->start && left - obs->start < E2FS_AGENT_WINDOW)
+		obs->adjacent |= UINT64_C(1) << (left - obs->start);
+	if (right && right >= obs->start && right - obs->start < E2FS_AGENT_WINDOW)
+		obs->adjacent |= UINT64_C(1) << (right - obs->start);
+
+	if (policy->write_ino == ctx->ino && policy->write_end > ctx->lblk)
+		remaining = policy->write_end - ctx->lblk;
+	obs->remaining = remaining > E2FS_AGENT_WINDOW ?
+			 E2FS_AGENT_WINDOW : remaining;
+	obs->recent = (policy->recent_x8 + 4) / 8;
+read_mask:
+	return read_free_mask(fs->block_map, obs->start, total, &obs->free_mask);
+}
+
 errcode_t e2fs_agent_allocate(ext2_filsys fs, blk64_t goal, blk64_t *block,
 			      struct blk_alloc_ctx *ctx,
 			      struct e2fs_agent_policy *policy)
 {
-	blk64_t start, first_free, first = fs->super->s_first_data_block;
-	blk64_t total = ext2fs_blocks_count(fs->super);
-	uint64_t free_mask;
-	int offset;
+	struct e2fs_agent_observation obs = { 0 };
+	blk64_t baseline;
+	unsigned int prediction = 0;
+	uint64_t started;
+	int offset = -1;
 	errcode_t err;
 
 	if (!fs->block_map) {
@@ -245,36 +305,40 @@ errcode_t e2fs_agent_allocate(ext2_filsys fs, blk64_t goal, blk64_t *block,
 	    EXT2FS_CLUSTER_RATIO(fs) != 1)
 		return ext2fs_new_block2(fs, goal, fs->block_map, block);
 
-	if (policy->active) {
-		start = goal >= first && goal < total ? goal : first;
-		err = read_free_mask(fs->block_map, start, total, &free_mask);
-		if (err)
-			goto fallback;
-		if (!free_mask) {
-			err = ext2fs_find_first_zero_block_bitmap2(fs->block_map,
-							 start, total - 1,
-							 &first_free);
-			if (err == ENOENT && start > first)
-				err = ext2fs_find_first_zero_block_bitmap2(
-					fs->block_map, first, start - 1, &first_free);
-			if (err)
-				goto fallback;
-			start = first_free;
-			err = read_free_mask(fs->block_map, start, total,
-					     &free_mask);
-			if (err || !free_mask)
-				goto fallback;
-		}
-		offset = e2fs_agent_choose(policy->runtime, start, goal, free_mask);
+	err = ext2fs_new_block2(fs, goal, fs->block_map, &baseline);
+	if (err)
+		return err;
+	*block = baseline;
+	if (policy->write_ino && policy->write_ino == ctx->ino)
+		policy->write_allocations++;
+	policy->decisions++;
+	started = monotonic_ns();
+	if (policy->active &&
+	    !observe(fs, goal, baseline, ctx, policy, &obs) && obs.free_mask) {
+		offset = e2fs_agent_choose(policy->runtime, &obs, &prediction);
 		if (offset >= 0 && offset < E2FS_AGENT_WINDOW &&
-		    (free_mask & (UINT64_C(1) << offset)))
-			return ext2fs_new_block2(fs, start + offset, fs->block_map,
-						 block);
-
+		    (obs.free_mask & (UINT64_C(1) << offset))) {
+			err = ext2fs_new_block2(fs, obs.start + offset,
+						 fs->block_map, block);
+			if (!err)
+				policy->changed += *block != baseline;
+			goto done;
+		}
 		/* Stop invoking a policy that has trapped or misallocated. */
 		policy->active = false;
 	}
-fallback:
 	policy->fallbacks++;
-	return ext2fs_new_block2(fs, goal, fs->block_map, block);
+done:
+	if (started)
+		policy->elapsed_ns += monotonic_ns() - started;
+	if (policy->debug)
+		fprintf(stderr, "allocation_agent_decision ino=%u logical=%" PRIu64
+			" start=%" PRIu64 " goal=%" PRIu64 " mask=%016" PRIx64
+			" adjacent=%016" PRIx64 " remaining=%u recent=%u"
+			" prediction=%u default=%" PRIu64 " selected=%" PRIu64
+			" offset=%d error=%ld\n", ctx->ino, (uint64_t)ctx->lblk,
+			(uint64_t)obs.start, (uint64_t)goal, obs.free_mask,
+			obs.adjacent, obs.remaining, obs.recent, prediction,
+			(uint64_t)baseline, (uint64_t)*block, offset, (long)err);
+	return err;
 }

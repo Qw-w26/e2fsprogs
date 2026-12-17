@@ -43,7 +43,8 @@ int e2fs_agent_smoke(struct e2fs_agent_policy *policy, int expect_fallback)
 	if (ext2fs_alloc_block3(fs, SMOKE_GOAL, (char *)buffer, &block, &ctx))
 		goto out;
 	if (trial.fallbacks != policy->fallbacks + expect_fallback ||
-	    block < SMOKE_GOAL || block >= SMOKE_GOAL + E2FS_AGENT_WINDOW ||
+	    ((!trial.runtime || !e2fs_agent_plans(trial.runtime)) &&
+	     (block < SMOKE_GOAL || block >= SMOKE_GOAL + E2FS_AGENT_WINDOW)) ||
 	    block == SMOKE_GOAL || block == SMOKE_GOAL + 1 ||
 	    block == SMOKE_GOAL + 3 ||
 	    !ext2fs_test_block_bitmap2(fs->block_map, block) ||

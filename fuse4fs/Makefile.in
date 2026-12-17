@@ -119,6 +119,17 @@ fuse4fs: $(FUSE4FS_OBJS) $(DEPLIBS) $(DEPLIBBLKID) $(DEPLIBUUID) \
 		$(LIBFUSE) $(LIBBLKID) $(LIBUUID) $(LIBEXT2FS) $(LIBINTL) \
 		$(CLOCK_GETTIME_LIB) $(SYSLIBS) $(LIBS_E2P) $(agent_libs)
 
+# Benchmark-only variant with a trusted offline data placement.
+fuse4fs-oracle: $(FUSE4FS_OBJS) oracle_replay.o $(DEPLIBS) $(DEPLIBS_E2P) \
+		$(DEPLIBBLKID) $(DEPLIBUUID)
+	$(Q) $(CC) $(ALL_LDFLAGS) -Wl,--wrap=ext2fs_alloc_block3 -o $@ \
+		$(FUSE4FS_OBJS) oracle_replay.o $(LIBS) $(LIBFUSE) $(LIBBLKID) \
+		$(LIBUUID) $(LIBINTL) $(CLOCK_GETTIME_LIB) $(SYSLIBS) \
+		$(LIBS_E2P) $(agent_libs)
+
+oracle_replay.o: $(top_srcdir)/bench/oracle_block_allocator/oracle_replay.c
+	$(Q) $(CC) -c $(ALL_CFLAGS) $< -o $@
+
 journal.o: $(srcdir)/../debugfs/journal.c
 	$(E) "	CC $<"
 	$(Q) $(CC) -c $(JOURNAL_CFLAGS) -I$(srcdir) \
@@ -237,3 +248,6 @@ recovery.o: $(srcdir)/../e2fsck/recovery.c $(srcdir)/../e2fsck/jfs_user.h \
  $(top_srcdir)/lib/support/quotaio_tree.h \
  $(top_srcdir)/lib/ext2fs/fast_commit.h $(top_srcdir)/lib/ext2fs/jfs_compat.h \
  $(top_srcdir)/lib/support/list.h $(top_srcdir)/lib/ext2fs/kernel-jbd.h
+
+clean::
+	$(RM) -f fuse4fs-oracle oracle_replay.o

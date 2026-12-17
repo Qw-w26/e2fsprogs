@@ -35,6 +35,16 @@ int main(void)
 		{ "unaligned free mask", POLICY_SIGNATURE
 		  "{ return (free_mask & 0x800000000000000fULL) == "
 		  "0x8000000000000004ULL ? 63 : -1; }", 1, 0 },
+		{ "predictive policy", "int plan_block(unsigned long long start, "
+		  "unsigned long long goal, unsigned long long mask, "
+		  "unsigned long long adjacent, unsigned long long remaining, "
+		  "unsigned long long recent) { return "
+		  "64 * remaining + (goal - start); }", 1, 0 },
+		{ "missing prediction", "int plan_block(unsigned long long start, "
+		  "unsigned long long goal, unsigned long long mask, "
+		  "unsigned long long adjacent, unsigned long long remaining, "
+		  "unsigned long long recent) { return __builtin_ctzll(mask); }",
+		  0, 0 },
 		{ "syntax error", POLICY_SIGNATURE "{ return ;", 0, 0 },
 		{ "missing export", "int other(void) { return 1; }", 0, 0 },
 		{ "wrong type", "int allocate_block(int mask) { return mask; }",
@@ -80,6 +90,7 @@ int main(void)
 #endif
 
 #define POLICY_EXPORT "allocate_block"
+#define PLAN_EXPORT "plan_block"
 #define POLICY_MEMORY (2 * 65536)
 #define POLICY_FUEL 100000
 
@@ -87,6 +98,7 @@ struct e2fs_agent_runtime {
 	wasm_engine_t *engine;
 	wasmtime_store_t *store;
 	wasmtime_func_t allocate;
+	bool plans;
 };
 
 void e2fs_agent_close(struct e2fs_agent_policy *policy)
@@ -120,6 +132,7 @@ static int load_module(const char *path, struct e2fs_agent_runtime *runtime)
 	wasmtime_extern_t entry;
 	wasm_functype_t *type;
 	const wasm_valtype_vec_t *args, *results;
+	size_t nargs = 3, i;
 	wasmtime_error_t *error;
 	wasm_trap_t *trap = NULL;
 	wasm_config_t *config;
@@ -159,21 +172,31 @@ static int load_module(const char *path, struct e2fs_agent_runtime *runtime)
 	wasmtime_store_limiter(runtime->store, POLICY_MEMORY, 64, 1, 1, 1);
 	context = wasmtime_store_context(runtime->store);
 	error = wasmtime_instance_new(context, module, NULL, 0, &instance, &trap);
-	if (failed_call(error, trap) ||
-	    !wasmtime_instance_export_get(context, &instance, POLICY_EXPORT,
-					  sizeof(POLICY_EXPORT) - 1, &entry) ||
-	    entry.kind != WASMTIME_EXTERN_FUNC)
+	if (failed_call(error, trap))
+		goto out;
+	if (wasmtime_instance_export_get(context, &instance, PLAN_EXPORT,
+					 sizeof(PLAN_EXPORT) - 1, &entry)) {
+		runtime->plans = true;
+		nargs = 6;
+	} else if (!wasmtime_instance_export_get(context, &instance,
+						 POLICY_EXPORT,
+						 sizeof(POLICY_EXPORT) - 1,
+						 &entry))
+		goto out;
+	if (entry.kind != WASMTIME_EXTERN_FUNC)
 		goto out;
 	runtime->allocate = entry.of.func;
 	type = wasmtime_func_type(context, &runtime->allocate);
 	args = wasm_functype_params(type);
 	results = wasm_functype_results(type);
-	if (args->size == 3 && results->size == 1 &&
-	    wasm_valtype_kind(args->data[0]) == WASM_I64 &&
-	    wasm_valtype_kind(args->data[1]) == WASM_I64 &&
-	    wasm_valtype_kind(args->data[2]) == WASM_I64 &&
-	    wasm_valtype_kind(results->data[0]) == WASM_I32)
-		status = 0;
+	if (args->size == nargs && results->size == 1 &&
+	    wasm_valtype_kind(results->data[0]) == WASM_I32) {
+		for (i = 0; i < nargs; i++)
+			if (wasm_valtype_kind(args->data[i]) != WASM_I64)
+				break;
+		if (i == nargs)
+			status = 0;
+	}
 	wasm_functype_delete(type);
 out:
 	if (module)
@@ -198,7 +221,8 @@ static int run_compiler(int source, const char *directory)
 			"--target=wasm32", "-fuse-ld=lld", "-std=c99", "-O2",
 			"-ffreestanding", "-nostdinc", "-nostdlib",
 			"-Werror=implicit-function-declaration",
-			"-Wl,--no-entry,--export=" POLICY_EXPORT,
+			"-Wl,--no-entry,--export-if-defined=" POLICY_EXPORT,
+			"-Wl,--export-if-defined=" PLAN_EXPORT,
 			"-x", "c", "-", "-o", "policy.wasm", NULL
 		};
 		char *const environment[] = {
@@ -280,22 +304,42 @@ int e2fs_agent_validate(const char *workspace, const char *source, size_t length
 	return 0;
 }
 
-int e2fs_agent_choose(struct e2fs_agent_runtime *runtime, blk64_t start,
-		      blk64_t goal, uint64_t free_mask)
+bool e2fs_agent_plans(struct e2fs_agent_runtime *runtime)
+{
+	return runtime->plans;
+}
+
+int e2fs_agent_choose(struct e2fs_agent_runtime *runtime,
+		      const struct e2fs_agent_observation *observation,
+		      unsigned int *prediction)
 {
 	wasmtime_context_t *context = wasmtime_store_context(runtime->store);
 	wasmtime_val_t args[] = {
-		{ .kind = WASMTIME_I64, .of.i64 = start },
-		{ .kind = WASMTIME_I64, .of.i64 = goal },
-		{ .kind = WASMTIME_I64, .of.i64 = free_mask },
+		{ .kind = WASMTIME_I64, .of.i64 = observation->start },
+		{ .kind = WASMTIME_I64, .of.i64 = observation->goal },
+		{ .kind = WASMTIME_I64, .of.i64 = observation->free_mask },
+		{ .kind = WASMTIME_I64, .of.i64 = observation->adjacent },
+		{ .kind = WASMTIME_I64, .of.i64 = observation->remaining },
+		{ .kind = WASMTIME_I64, .of.i64 = observation->recent },
 	};
 	wasmtime_val_t result;
 	wasmtime_error_t *error;
 	wasm_trap_t *trap = NULL;
+	int value;
 
+	*prediction = 0;
 	if (failed_call(wasmtime_context_set_fuel(context, POLICY_FUEL), NULL))
 		return -1;
-	error = wasmtime_func_call(context, &runtime->allocate, args, 3,
-				   &result, 1, &trap);
-	return failed_call(error, trap) ? -1 : result.of.i32;
+	error = wasmtime_func_call(context, &runtime->allocate, args,
+				   runtime->plans ? 6 : 3, &result, 1, &trap);
+	if (failed_call(error, trap))
+		return -1;
+	value = result.of.i32;
+	if (!runtime->plans)
+		return value;
+	if (value < E2FS_AGENT_WINDOW ||
+	    value >= (E2FS_AGENT_WINDOW + 1) * E2FS_AGENT_WINDOW)
+		return -1;
+	*prediction = value / E2FS_AGENT_WINDOW;
+	return value % E2FS_AGENT_WINDOW;
 }

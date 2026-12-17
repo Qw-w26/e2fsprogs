@@ -5,7 +5,8 @@ CPPFLAGS += -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64
 CFLAGS ?= -O2 -g
 CFLAGS += -std=gnu99 -Wall -Wextra
 
-programs = chopper_adapter extent_metrics workload_trace
+programs = chopper_adapter extent_metrics workload_trace \
+	aging_allocation mixed_lifetime dynamic_allocation
 targets = $(addprefix $(builddir)/oracle2-,$(programs))
 ext2fs_libs = $(builddir)/lib/libext2fs.a $(builddir)/lib/libcom_err.a
 
