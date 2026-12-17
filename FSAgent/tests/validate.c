@@ -19,8 +19,7 @@
 struct policy_case {
 	const char *name;
 	const char *source;
-	int compiles;
-	int passes_smoke;
+	int activates;
 	int fails_next;
 };
 
@@ -32,21 +31,25 @@ int main(void)
 {
 	static const struct policy_case cases[] = {
 		{ "valid", POLICY_SIGNATURE "{ return __builtin_ctzll(free_mask); }",
-		  1, 1, 0 },
-		{ "syntax error", POLICY_SIGNATURE "{ return ;", 0, 0, 0 },
-		{ "missing export", "int other(void) { return 1; }", 0, 0, 0 },
+		  1, 0 },
+		{ "unaligned free mask", POLICY_SIGNATURE
+		  "{ return (free_mask & 0x800000000000000fULL) == "
+		  "0x8000000000000004ULL ? 63 : -1; }", 1, 0 },
+		{ "syntax error", POLICY_SIGNATURE "{ return ;", 0, 0 },
+		{ "missing export", "int other(void) { return 1; }", 0, 0 },
 		{ "wrong type", "int allocate_block(int mask) { return mask; }",
-		  0, 0, 0 },
+		  0, 0 },
 		{ "blocked compiler directives", "#include </etc/passwd>\n",
-		  0, 0, 0 },
-		{ "occupied block", POLICY_SIGNATURE "{ return 0; }", 1, 0, 0 },
-		{ "outside window", POLICY_SIGNATURE "{ return 64; }", 1, 0, 0 },
-		{ "trap", POLICY_SIGNATURE "{ __builtin_trap(); }", 1, 0, 0 },
-		{ "timeout", POLICY_SIGNATURE "{ volatile int n = 0; for (;;) n = 1; }", 1, 0, 0 },
+		  0, 0 },
+		{ "occupied block", POLICY_SIGNATURE "{ return 1; }", 0, 0 },
+		{ "outside window", POLICY_SIGNATURE "{ return 64; }", 0, 0 },
+		{ "trap", POLICY_SIGNATURE "{ __builtin_trap(); }", 0, 0 },
+		{ "timeout", POLICY_SIGNATURE
+		  "{ volatile int n = 0; for (;;) n = 1; }", 0, 0 },
 		{ "trap after validation",
 		  POLICY_SIGNATURE "{ static volatile int calls; "
 		  "if (calls++) __builtin_trap(); "
-		  "return __builtin_ctzll(free_mask); }", 1, 1, 1 },
+		  "return __builtin_ctzll(free_mask); }", 1, 1 },
 	};
 	int failed = 0;
 	size_t i;
@@ -58,12 +61,13 @@ int main(void)
 	for (i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
 		const struct policy_case *test = &cases[i];
 		struct e2fs_agent_policy policy = { .enabled = true };
-		int loaded = !e2fs_agent_compile(directory, test->source,
-						strlen(test->source), &policy);
-		int smoke = !e2fs_agent_smoke(&policy, !test->passes_smoke);
+		int loaded = !e2fs_agent_validate(directory, test->source,
+						 strlen(test->source), &policy);
 
-		if (loaded != test->compiles || !smoke ||
-		    (test->fails_next && e2fs_agent_smoke(&policy, 1))) {
+		if (loaded != test->activates || policy.active != test->activates ||
+		    !!policy.runtime != test->activates ||
+		    ((!test->activates || test->fails_next) &&
+		     e2fs_agent_smoke(&policy, 1))) {
 			fprintf(stderr, "Agent test failed: %s\n", test->name);
 			failed = 1;
 		}
@@ -216,10 +220,9 @@ static int run_compiler(int source, const char *directory)
 		0 : -1;
 }
 
-int e2fs_agent_compile(const char *workspace, const char *source, size_t length,
-		       struct e2fs_agent_policy *policy)
+static int compile_policy(const char *workspace, const char *source,
+			  size_t length, struct e2fs_agent_policy *policy)
 {
-	struct e2fs_agent_policy loaded = { 0 };
 	char *directory = NULL, *path = NULL;
 	int fd = -1, status = -1;
 	ssize_t count;
@@ -245,12 +248,10 @@ int e2fs_agent_compile(const char *workspace, const char *source, size_t length,
 	if (count != (ssize_t)length || lseek(fd, 0, SEEK_SET) ||
 	    run_compiler(fd, directory))
 		goto cleanup;
-	loaded.runtime = calloc(1, sizeof(*loaded.runtime));
-	if (!loaded.runtime || load_module(path, loaded.runtime))
+	policy->runtime = calloc(1, sizeof(*policy->runtime));
+	if (!policy->runtime || load_module(path, policy->runtime))
 		goto cleanup;
-	policy->runtime = loaded.runtime;
 	policy->active = true;
-	loaded.runtime = NULL;
 	status = 0;
 cleanup:
 	if (fd >= 0)
@@ -258,11 +259,25 @@ cleanup:
 	if (path)
 		unlink(path);
 	rmdir(directory);
-	e2fs_agent_close(&loaded);
 out:
 	free(path);
 	free(directory);
 	return status;
+}
+
+int e2fs_agent_validate(const char *workspace, const char *source, size_t length,
+			struct e2fs_agent_policy *policy)
+{
+	struct e2fs_agent_policy candidate = { .enabled = true };
+
+	if (compile_policy(workspace, source, length, &candidate) ||
+	    e2fs_agent_smoke(&candidate, 0)) {
+		e2fs_agent_close(&candidate);
+		return -1;
+	}
+	policy->runtime = candidate.runtime;
+	policy->active = true;
+	return 0;
 }
 
 int e2fs_agent_choose(struct e2fs_agent_runtime *runtime, blk64_t start,

@@ -14,14 +14,24 @@ int allocate_block(unsigned long long start, unsigned long long goal,
 
 This function runs for new buffered data block allocations in regular extent
 files. Bit i in the nonzero free_mask means that physical block start + i is
-available. The window can move to the next free space if the original goal
-is in a fully occupied region. Implement the placement algorithm and return
-the index (0 through 63) of one set bit. Use the original goal and the available runs
-to choose placement near the file and limit fragmentation. Include all C
-helpers in policy.c. The host invokes the function on a synthetic fragmented
-bitmap before enabling it and on real bitmap snapshots afterward.
+available. The window starts at the allocation goal if it is in range and
+can move to free space when the current region is full. Return the index
+(0 through 63) of one set bit. The host checks the result on a synthetic
+fragmented bitmap before enabling the policy.
 
-Scan the 64-bit window at most once. Use freestanding C99
-without headers, preprocessor directives, inline assembly, imports, or system
-calls. The host compiles it as WebAssembly. The allocator owns the live
-bitmap, block accounting, and extent updates. Return JSON only.
+Prioritize allocation throughput and tail latency. Take the goal immediately
+when available to preserve locality for sequential writes. Otherwise choose
+a nearby free block with a fixed number of bit operations. Use
+__builtin_ctzll on a nonzero mask to get its first set bit, and
+__builtin_clzll on a nonzero mask when searching from the high end.
+Most windows start at the goal. For scattered writes, consider an adjacent
+free run only when its start is within one block of the nearest free
+offset. Keep shifts within 0 through 63. Avoid loops, locks, dynamic
+allocation, persistent state, and auxiliary data structures. The policy
+runs under the filesystem's allocation lock, so extra work also increases
+contention for other callers.
+
+Include all helpers in policy.c. Use freestanding C99 without headers,
+preprocessor directives, inline assembly, imports, or system calls. The host
+compiles it as WebAssembly. The allocator owns the live bitmap, block
+accounting, and extent updates. Return JSON only.

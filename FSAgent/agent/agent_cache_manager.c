@@ -14,7 +14,6 @@
 
 #define POLICY_FILE "policy.c"
 #define MAX_WORKSPACE_EDITS 32
-#define DEFAULT_REUSE_WINDOW 256
 
 /* Walk relative directory components without following workspace symlinks. */
 static int open_parent(int workspace, char *path, char **name)
@@ -189,12 +188,9 @@ int e2fs_agent_load(ext2_filsys fs, const char *config_path,
 	    edit_file(dir, POLICY_FILE, source) || !source)
 		goto out;
 
-	if (e2fs_agent_compile(workspace, json_object_get_string(source),
-			       json_object_get_string_len(source), policy) ||
-	    e2fs_agent_smoke(policy, 0)) {
-		policy->active = false;
+	if (e2fs_agent_validate(workspace, json_object_get_string(source),
+				json_object_get_string_len(source), policy))
 		goto out;
-	}
 	status = 1;
 
 out:
@@ -206,39 +202,26 @@ out:
 	return status;
 }
 
-static errcode_t default_allocate(ext2_filsys fs, blk64_t goal, blk64_t *block)
+static errcode_t read_free_mask(ext2fs_block_bitmap map, blk64_t start,
+				blk64_t end, uint64_t *free_mask)
 {
-	blk64_t start, end, free_block;
-	blk64_t total = ext2fs_blocks_count(fs->super);
+	uint64_t occupied[2] = { 0 };
+	unsigned int shift = (start - ext2fs_get_block_bitmap_start2(map)) & 7;
+	unsigned int count = end - start < E2FS_AGENT_WINDOW ?
+			     end - start : E2FS_AGENT_WINDOW;
+	uint64_t bits;
+	errcode_t err;
 
-	if (goal < fs->super->s_first_data_block || goal >= total - 1)
-		goto allocate;
-
-	/* Keep the next allocation close when it can extend a physical run. */
-	start = goal + 1;
-	end = start + DEFAULT_REUSE_WINDOW - 1;
-	if (end >= total)
-		end = total - 1;
-	if (!ext2fs_test_block_bitmap2(fs->block_map, start)) {
-		if (ext2fs_test_block_bitmap2(fs->block_map, goal))
-			goal = start;
-		goto allocate;
-	}
-
-	/* Search locally for space for this block and at least one more. */
-	while (start < end &&
-	       !ext2fs_find_first_zero_block_bitmap2(fs->block_map, start, end,
-						    &free_block) &&
-	       free_block < end) {
-		if (!ext2fs_test_block_bitmap2(fs->block_map, free_block + 1)) {
-			goal = free_block;
-			break;
-		}
-		start = free_block + 2;
-	}
-
-allocate:
-	return ext2fs_new_block2(fs, goal, fs->block_map, block);
+	/* The bitarray backend copies from the containing byte. */
+	err = ext2fs_get_block_bitmap_range2(map, start - shift, count + shift,
+					    occupied);
+	if (err)
+		return err;
+	bits = ext2fs_le64_to_cpu(occupied[0]) >> shift;
+	if (shift)
+		bits |= ext2fs_le64_to_cpu(occupied[1]) << (64 - shift);
+	*free_mask = ~bits & (UINT64_MAX >> (E2FS_AGENT_WINDOW - count));
+	return 0;
 }
 
 errcode_t e2fs_agent_allocate(ext2_filsys fs, blk64_t goal, blk64_t *block,
@@ -247,8 +230,7 @@ errcode_t e2fs_agent_allocate(ext2_filsys fs, blk64_t goal, blk64_t *block,
 {
 	blk64_t start, first_free, first = fs->super->s_first_data_block;
 	blk64_t total = ext2fs_blocks_count(fs->super);
-	uint64_t free_mask = 0;
-	unsigned int i, count;
+	uint64_t free_mask;
 	int offset;
 	errcode_t err;
 
@@ -265,21 +247,23 @@ errcode_t e2fs_agent_allocate(ext2_filsys fs, blk64_t goal, blk64_t *block,
 
 	if (policy->active) {
 		start = goal >= first && goal < total ? goal : first;
-		err = ext2fs_find_first_zero_block_bitmap2(fs->block_map, start,
-							 total - 1, &first_free);
-		if (err == ENOENT && start > first)
-			err = ext2fs_find_first_zero_block_bitmap2(fs->block_map,
-							 first, start - 1,
-							 &first_free);
+		err = read_free_mask(fs->block_map, start, total, &free_mask);
 		if (err)
 			goto fallback;
-		if (first_free < start || first_free - start >= E2FS_AGENT_WINDOW)
+		if (!free_mask) {
+			err = ext2fs_find_first_zero_block_bitmap2(fs->block_map,
+							 start, total - 1,
+							 &first_free);
+			if (err == ENOENT && start > first)
+				err = ext2fs_find_first_zero_block_bitmap2(
+					fs->block_map, first, start - 1, &first_free);
+			if (err)
+				goto fallback;
 			start = first_free;
-		count = total - start < E2FS_AGENT_WINDOW ?
-			total - start : E2FS_AGENT_WINDOW;
-		for (i = first_free - start; i < count; i++) {
-			if (!ext2fs_test_block_bitmap2(fs->block_map, start + i))
-				free_mask |= UINT64_C(1) << i;
+			err = read_free_mask(fs->block_map, start, total,
+					     &free_mask);
+			if (err || !free_mask)
+				goto fallback;
 		}
 		offset = e2fs_agent_choose(policy->runtime, start, goal, free_mask);
 		if (offset >= 0 && offset < E2FS_AGENT_WINDOW &&
@@ -292,5 +276,5 @@ errcode_t e2fs_agent_allocate(ext2_filsys fs, blk64_t goal, blk64_t *block,
 	}
 fallback:
 	policy->fallbacks++;
-	return default_allocate(fs, goal, block);
+	return ext2fs_new_block2(fs, goal, fs->block_map, block);
 }

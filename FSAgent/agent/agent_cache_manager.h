@@ -23,8 +23,8 @@ struct e2fs_agent_policy {
 int e2fs_agent_load(ext2_filsys fs, const char *config_path,
 		    const char *prompt_path, const char *workspace,
 		    struct e2fs_agent_policy *policy);
-int e2fs_agent_compile(const char *workspace, const char *source, size_t length,
-		       struct e2fs_agent_policy *policy);
+int e2fs_agent_validate(const char *workspace, const char *source, size_t length,
+			struct e2fs_agent_policy *policy);
 int e2fs_agent_smoke(struct e2fs_agent_policy *policy, int expect_fallback);
 int e2fs_agent_choose(struct e2fs_agent_runtime *runtime, blk64_t start,
 		      blk64_t goal, uint64_t free_mask);
