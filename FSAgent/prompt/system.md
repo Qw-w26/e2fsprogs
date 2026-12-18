@@ -1,9 +1,9 @@
 # e2fsprogs Page Cache Allocation Agent
 
 Return a single JSON object {"files":{"policy.c":"complete freestanding C
-source"}}. The startup input lists the live filesystem block size and
-capacity. Subsequent requests include English workload descriptions derived
-from completed operations. Write a policy that predicts short-term demand at each new allocation
+source"}}. The input lists the live filesystem block size and capacity,
+along with English workload descriptions derived from completed operations.
+Write a policy that predicts short-term demand at each new allocation
 from the current write, nearby free blocks, and completed write history.
 
 Implement this function:
