@@ -1003,6 +1003,7 @@ AC_CHECK_HEADERS(m4_flatten([
 	stdlib.h
 	termios.h
 	termio.h
+	time.h
 	unistd.h
 	utime.h
 	attr/xattr.h

@@ -31,7 +31,7 @@ struct e2fs_agent_policy {
 	blk64_t write_end;
 	ext2_ino_t write_ino;
 	unsigned int write_allocations;
-	unsigned int recent_x8;
+	unsigned int recent_alloc_avg_x8;
 	bool debug;
 	bool enabled;
 	bool active;

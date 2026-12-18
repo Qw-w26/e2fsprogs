@@ -2,12 +2,16 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#ifdef HAVE_INTTYPES_H
 #include <inttypes.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef HAVE_TIME_H
 #include <time.h>
+#endif
 #include <unistd.h>
 
 #include "agent_cache_manager.h"
@@ -225,8 +229,9 @@ void e2fs_agent_finish_write(struct e2fs_agent_policy *policy)
 		return;
 	if (sample > E2FS_AGENT_WINDOW)
 		sample = E2FS_AGENT_WINDOW;
-	policy->recent_x8 = policy->recent_x8 ?
-		(3 * policy->recent_x8 + 8 * sample + 2) / 4 : 8 * sample;
+	policy->recent_alloc_avg_x8 = policy->recent_alloc_avg_x8 ?
+		(3 * policy->recent_alloc_avg_x8 + 8 * sample + 2) / 4 :
+		8 * sample;
 }
 
 static errcode_t observe(ext2_filsys fs, blk64_t goal, blk64_t baseline,
@@ -278,7 +283,7 @@ static errcode_t observe(ext2_filsys fs, blk64_t goal, blk64_t baseline,
 		remaining = policy->write_end - ctx->lblk;
 	obs->remaining = remaining > E2FS_AGENT_WINDOW ?
 			 E2FS_AGENT_WINDOW : remaining;
-	obs->recent = (policy->recent_x8 + 4) / 8;
+	obs->recent = (policy->recent_alloc_avg_x8 + 4) / 8;
 read_mask:
 	return read_free_mask(fs->block_map, obs->start, total, &obs->free_mask);
 }
