@@ -12,6 +12,8 @@
 #define E2FS_AGENT_FALLBACK_XATTR "user.e2fs_agent.fallbacks"
 
 struct e2fs_agent_runtime;
+struct e2fs_agent_monitor;
+struct json_object;
 
 struct e2fs_agent_observation {
 	blk64_t start;
@@ -20,10 +22,16 @@ struct e2fs_agent_observation {
 	uint64_t adjacent;
 	unsigned int remaining;
 	unsigned int recent;
+	uint64_t file_blocks;
+	unsigned int file_sequential, file_average;
+	unsigned int small, large, sequential, interleaved, change;
 };
 
 struct e2fs_agent_policy {
 	struct e2fs_agent_runtime *runtime;
+	struct e2fs_agent_monitor *monitor;
+	char *source;
+	uint64_t invocations, detections, switches;
 	uint64_t fallbacks;
 	uint64_t decisions;
 	uint64_t changed;
@@ -40,6 +48,11 @@ struct e2fs_agent_policy {
 int e2fs_agent_load(ext2_filsys fs, const char *config_path,
 		    const char *prompt_path, const char *workspace,
 		    struct e2fs_agent_policy *policy);
+struct json_object *e2fs_agent_input(ext2_filsys fs);
+int e2fs_agent_generate(struct json_object *input, const char *config_path,
+			const char *prompt_path, const char *workspace,
+			struct e2fs_agent_policy *policy);
+int e2fs_agent_publish(const char *workspace, const char *source);
 int e2fs_agent_validate(const char *workspace, const char *source, size_t length,
 			struct e2fs_agent_policy *policy);
 int e2fs_agent_smoke(struct e2fs_agent_policy *policy, int expect_fallback);

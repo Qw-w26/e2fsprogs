@@ -1,15 +1,20 @@
 # e2fsprogs Page Cache Allocation Agent
 
 Return a single JSON object {"files":{"policy.c":"complete freestanding C
-source"}}. The startup input lists only the live filesystem block size and
-capacity. Write a policy that predicts short-term demand at each new allocation
+source"}}. The startup input lists the live filesystem block size and
+capacity. Subsequent requests include English workload descriptions derived
+from completed operations. Write a policy that predicts short-term demand at each new allocation
 from the current write, nearby free blocks, and completed write history.
 
 Implement this function:
 
 int plan_block(unsigned long long start, unsigned long long goal,
                unsigned long long free_mask, unsigned long long adjacent,
-               unsigned long long remaining, unsigned long long recent);
+               unsigned long long remaining, unsigned long long recent,
+               unsigned long long file_blocks, unsigned long long file_sequential,
+               unsigned long long file_average, unsigned long long small,
+               unsigned long long large, unsigned long long sequential,
+               unsigned long long interleaved, unsigned long long change);
 
 Bit i of free_mask means physical block start + i is free. The mask is nonzero.
 Goal is the default allocator's free block. Adjacent marks candidate blocks that
@@ -18,6 +23,15 @@ free_mask. Remaining counts blocks through the end of the current write,
 including this block, and can include already mapped blocks. Recent is the
 rounded moving average of newly allocated blocks per past allocating write,
 or zero when no history is available. Both counts are bounded by 64.
+
+File_blocks is the file's allocated block count. File_average is the mean
+new allocation count of its completed writes. File_sequential, small, large,
+sequential, interleaved and change are integers from 0 to 100. They describe
+the file's sequential writing, global small (at most two new blocks) and large
+(at least eight new blocks) writes, sequential writing, interleaving of allocating
+writes to different inodes, and recent workload change score, respectively.
+Zero can also mean insufficient history. Use the additional observations to
+adapt short-term predictions without sacrificing current-request continuity.
 
 Predict a near-term run length in 1 through 64 and return
 64 * prediction + offset, where offset indexes a set bit of free_mask.

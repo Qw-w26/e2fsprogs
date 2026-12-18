@@ -159,11 +159,19 @@ struct json_object *agent_request(const struct agent_config *config,
 	curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json_object_to_json_string(body));
 	curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, collect_response);
 	curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
-	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
+	curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+	curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
 	curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
 	curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
-	if (!curl_easy_perform(curl) && response.data)
-		result = response_content(response.data);
+	{
+		CURLcode status = curl_easy_perform(curl);
+
+		if (!status && response.data)
+			result = response_content(response.data);
+		else if (status)
+			fprintf(stderr, "allocation_agent_request_failed: %s\n",
+				curl_easy_strerror(status));
+	}
 out:
 	curl_easy_cleanup(curl);
 	curl_slist_free_all(headers);

@@ -13,6 +13,7 @@
 #include <wasmtime.h>
 
 #include "../agent/agent_cache_manager.h"
+#include "../agent/cache_manager_monitor.h"
 
 #ifdef E2FS_AGENT_TEST
 
@@ -26,6 +27,44 @@ struct policy_case {
 #define POLICY_SIGNATURE \
 	"int allocate_block(unsigned long long start, " \
 	"unsigned long long goal, unsigned long long free_mask)"
+
+static int test_shadow_switch(const char *directory)
+{
+	struct e2fs_agent_policy active = { .enabled = true };
+	struct e2fs_agent_policy candidate = { .enabled = true };
+	struct e2fs_agent_observation obs = {
+		.start = 100, .goal = 100, .free_mask = 0xf1,
+		.adjacent = 0x10, .remaining = 4,
+	};
+	const char *first = POLICY_SIGNATURE "{ return __builtin_ctzll(free_mask); }";
+	const char *better = POLICY_SIGNATURE
+		"{ return (free_mask & 0xf0) == 0xf0 ? 4 : __builtin_ctzll(free_mask); }";
+	struct e2fs_agent_runtime *original, *replacement;
+	int i, old_score, new_score, result = 1;
+
+	if (e2fs_monitor_init(&active, directory, directory, directory) ||
+	    e2fs_agent_validate(directory, first, strlen(first), &active) ||
+	    e2fs_agent_validate(directory, better, strlen(better), &candidate))
+		goto out;
+	original = active.runtime;
+	replacement = candidate.runtime;
+	for (i = 0; i < 16; i++)
+		e2fs_monitor_shadow(&active, &obs, 0);
+	if (!e2fs_monitor_try_candidate(&active, &candidate, &old_score, &new_score) ||
+	    active.runtime != replacement || candidate.runtime != original ||
+	    active.switches != 1 || new_score <= old_score)
+		goto out;
+	for (i = 0; i < 16; i++)
+		e2fs_monitor_shadow(&active, &obs, 4);
+	if (e2fs_monitor_try_candidate(&active, &candidate, &old_score, &new_score) ||
+	    active.runtime != replacement || active.switches != 1)
+		goto out;
+	result = 0;
+out:
+	e2fs_agent_close(&candidate);
+	e2fs_agent_close(&active);
+	return result;
+}
 
 int main(void)
 {
@@ -45,6 +84,15 @@ int main(void)
 		  "unsigned long long adjacent, unsigned long long remaining, "
 		  "unsigned long long recent) { return __builtin_ctzll(mask); }",
 		  0, 0 },
+		{ "workload features", "int plan_block(unsigned long long start, "
+		  "unsigned long long goal, unsigned long long mask, "
+		  "unsigned long long adjacent, unsigned long long remaining, "
+		  "unsigned long long recent, unsigned long long blocks, "
+		  "unsigned long long file_seq, unsigned long long file_avg, "
+		  "unsigned long long small, unsigned long long large, "
+		  "unsigned long long seq, unsigned long long interleaved, "
+		  "unsigned long long change) { return "
+		  "64 * (remaining + (change != 0)) + (goal - start); }", 1, 0 },
 		{ "syntax error", POLICY_SIGNATURE "{ return ;", 0, 0 },
 		{ "missing export", "int other(void) { return 1; }", 0, 0 },
 		{ "wrong type", "int allocate_block(int mask) { return mask; }",
@@ -83,6 +131,10 @@ int main(void)
 		}
 		e2fs_agent_close(&policy);
 	}
+	if (test_shadow_switch(directory)) {
+		fprintf(stderr, "Agent shadow switch test failed\n");
+		failed = 1;
+	}
 	if (rmdir(directory))
 		failed = 1;
 	return failed;
@@ -99,11 +151,14 @@ struct e2fs_agent_runtime {
 	wasmtime_store_t *store;
 	wasmtime_func_t allocate;
 	bool plans;
+	size_t nargs;
 };
 
 void e2fs_agent_close(struct e2fs_agent_policy *policy)
 {
 	struct e2fs_agent_runtime *runtime = policy->runtime;
+
+	e2fs_monitor_close(policy);
 
 	if (runtime) {
 		if (runtime->store)
@@ -112,6 +167,7 @@ void e2fs_agent_close(struct e2fs_agent_policy *policy)
 			wasm_engine_delete(runtime->engine);
 		free(runtime);
 	}
+	free(policy->source);
 	memset(policy, 0, sizeof(*policy));
 }
 
@@ -189,13 +245,17 @@ static int load_module(const char *path, struct e2fs_agent_runtime *runtime)
 	type = wasmtime_func_type(context, &runtime->allocate);
 	args = wasm_functype_params(type);
 	results = wasm_functype_results(type);
+	if (runtime->plans && args->size == 14)
+		nargs = 14;
 	if (args->size == nargs && results->size == 1 &&
 	    wasm_valtype_kind(results->data[0]) == WASM_I32) {
 		for (i = 0; i < nargs; i++)
 			if (wasm_valtype_kind(args->data[i]) != WASM_I64)
 				break;
-		if (i == nargs)
+		if (i == nargs) {
+			runtime->nargs = nargs;
 			status = 0;
+		}
 	}
 	wasm_functype_delete(type);
 out:
@@ -321,6 +381,14 @@ int e2fs_agent_choose(struct e2fs_agent_runtime *runtime,
 		{ .kind = WASMTIME_I64, .of.i64 = observation->adjacent },
 		{ .kind = WASMTIME_I64, .of.i64 = observation->remaining },
 		{ .kind = WASMTIME_I64, .of.i64 = observation->recent },
+		{ .kind = WASMTIME_I64, .of.i64 = observation->file_blocks },
+		{ .kind = WASMTIME_I64, .of.i64 = observation->file_sequential },
+		{ .kind = WASMTIME_I64, .of.i64 = observation->file_average },
+		{ .kind = WASMTIME_I64, .of.i64 = observation->small },
+		{ .kind = WASMTIME_I64, .of.i64 = observation->large },
+		{ .kind = WASMTIME_I64, .of.i64 = observation->sequential },
+		{ .kind = WASMTIME_I64, .of.i64 = observation->interleaved },
+		{ .kind = WASMTIME_I64, .of.i64 = observation->change },
 	};
 	wasmtime_val_t result;
 	wasmtime_error_t *error;
@@ -331,7 +399,7 @@ int e2fs_agent_choose(struct e2fs_agent_runtime *runtime,
 	if (failed_call(wasmtime_context_set_fuel(context, POLICY_FUEL), NULL))
 		return -1;
 	error = wasmtime_func_call(context, &runtime->allocate, args,
-				   runtime->plans ? 6 : 3, &result, 1, &trap);
+				   runtime->nargs, &result, 1, &trap);
 	if (failed_call(error, trap))
 		return -1;
 	value = result.of.i32;

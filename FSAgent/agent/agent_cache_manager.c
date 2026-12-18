@@ -15,10 +15,35 @@
 #include <unistd.h>
 
 #include "agent_cache_manager.h"
+#include "cache_manager_monitor.h"
 #include "openai_agent.h"
 
 #define POLICY_FILE "policy.c"
 #define MAX_WORKSPACE_EDITS 32
+
+/* Bootstrap with a bounded best-fit planner before any workload is observed. */
+static const char initial_policy[] =
+	"int plan_block(unsigned long long start, unsigned long long goal, "
+	"unsigned long long mask, unsigned long long adjacent, "
+	"unsigned long long remaining, unsigned long long recent) {\n"
+	"    unsigned int best = 0, i;\n"
+	"    int best_score = -1;\n"
+	"    for (i = 0; i < 64; i++) {\n"
+	"        unsigned long long bits = mask >> i;\n"
+	"        unsigned int run = 0, dist;\n"
+	"        int score;\n"
+	"        if (!(bits & 1)) continue;\n"
+	"        if (i && ((mask >> (i - 1)) & 1) &&\n"
+	"            !((adjacent >> i) & 1)) continue;\n"
+	"        while (bits & 1) { run++; bits >>= 1; }\n"
+	"        dist = start + i > goal ? start + i - goal : goal - start - i;\n"
+	"        score = run >= remaining ? 10000 - 100 * run : 100 * run;\n"
+	"        if (run >= remaining && ((adjacent >> i) & 1)) score += 10000;\n"
+	"        score -= dist;\n"
+	"        if (score > best_score) { best = i; best_score = score; }\n"
+	"    }\n"
+	"    return 64 * remaining + best;\n"
+	"}\n";
 
 /* Walk relative directory components without following workspace symlinks. */
 static int open_parent(int workspace, char *path, char **name)
@@ -126,12 +151,71 @@ static int apply_edits(int workspace, struct json_object *files)
 	return 0;
 }
 
-int e2fs_agent_load(ext2_filsys fs, const char *config_path,
+struct json_object *e2fs_agent_input(ext2_filsys fs)
+{
+	struct json_object *input = json_object_new_object();
+
+	if (!input)
+		return NULL;
+	json_object_object_add(input, "block_size", json_object_new_int(fs->blocksize));
+	json_object_object_add(input, "total_blocks",
+			       json_object_new_uint64(ext2fs_blocks_count(fs->super)));
+	json_object_object_add(input, "free_blocks",
+			       json_object_new_uint64(ext2fs_free_blocks_count(fs->super)));
+	return input;
+}
+
+int e2fs_agent_publish(const char *workspace, const char *source)
+{
+	int dir = open(workspace, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	int status;
+
+	if (dir < 0)
+		return -1;
+	status = write_source(dir, POLICY_FILE, source, strlen(source));
+	close(dir);
+	return status;
+}
+
+int e2fs_agent_load(ext2_filsys fs EXT2FS_ATTR((unused)), const char *config_path,
 		    const char *prompt_path, const char *workspace,
 		    struct e2fs_agent_policy *policy)
 {
 	struct agent_config config;
-	struct json_object *input = NULL, *answer = NULL, *files, *source;
+	int dir, status = -1;
+
+	if (!config_path) {
+		policy->enabled = false;
+		return 0;
+	}
+	if (agent_config_read(config_path, &config))
+		return -1;
+	policy->enabled = config.enabled;
+	agent_config_free(&config);
+	if (!policy->enabled)
+		return 0;
+	if (mkdir(workspace, 0700) && errno != EEXIST)
+		return -1;
+	dir = open(workspace, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+	if (dir < 0)
+		return -1;
+	if (!e2fs_agent_validate(workspace, initial_policy,
+				 sizeof(initial_policy) - 1, policy) &&
+	    !write_source(dir, POLICY_FILE, initial_policy,
+			  sizeof(initial_policy) - 1))
+		status = 1;
+	close(dir);
+	if (e2fs_monitor_init(policy, config_path, prompt_path, workspace))
+		status = -1;
+	return status;
+}
+
+int e2fs_agent_generate(struct json_object *input, const char *config_path,
+			const char *prompt_path, const char *workspace,
+			struct e2fs_agent_policy *policy)
+{
+	struct agent_config config;
+	struct json_object *answer = NULL, *files, *source;
 	int dir = -1, status = -1;
 
 	policy->enabled = true;
@@ -148,15 +232,6 @@ int e2fs_agent_load(ext2_filsys fs, const char *config_path,
 	if (dir < 0)
 		goto out;
 
-	input = json_object_new_object();
-	if (!input)
-		goto out;
-	json_object_object_add(input, "block_size",
-			       json_object_new_int(fs->blocksize));
-	json_object_object_add(input, "total_blocks",
-			       json_object_new_uint64(ext2fs_blocks_count(fs->super)));
-	json_object_object_add(input, "free_blocks",
-			       json_object_new_uint64(ext2fs_free_blocks_count(fs->super)));
 	if (policy->debug)
 		fprintf(stderr, "allocation_agent_start input=%s\n",
 			json_object_to_json_string_ext(input, JSON_C_TO_STRING_PLAIN));
@@ -168,11 +243,14 @@ int e2fs_agent_load(ext2_filsys fs, const char *config_path,
 	    json_object_object_length(files) > MAX_WORKSPACE_EDITS ||
 	    apply_edits(dir, files) ||
 	    !json_object_object_get_ex(files, POLICY_FILE, &source) ||
-	    edit_file(dir, POLICY_FILE, source) || !source)
+	    !source)
 		goto out;
 
 	if (e2fs_agent_validate(workspace, json_object_get_string(source),
 				json_object_get_string_len(source), policy))
+		goto out;
+	policy->source = strdup(json_object_get_string(source));
+	if (!policy->source)
 		goto out;
 	if (policy->debug)
 		fprintf(stderr, "allocation_agent_policy output=%s\n",
@@ -183,7 +261,6 @@ out:
 	if (dir >= 0)
 		close(dir);
 	json_object_put(answer);
-	json_object_put(input);
 	agent_config_free(&config);
 	return status;
 }
@@ -248,7 +325,7 @@ static errcode_t observe(ext2_filsys fs, blk64_t goal, blk64_t baseline,
 	obs->start = baseline;
 	obs->goal = goal;
 	obs->remaining = 1;
-	if (!e2fs_agent_plans(policy->runtime)) {
+	if (policy->active && !e2fs_agent_plans(policy->runtime)) {
 		obs->start = goal >= first && goal < total ? goal : first;
 		if (baseline < obs->start ||
 		    baseline - obs->start >= E2FS_AGENT_WINDOW)
@@ -284,6 +361,9 @@ static errcode_t observe(ext2_filsys fs, blk64_t goal, blk64_t baseline,
 	obs->remaining = remaining > E2FS_AGENT_WINDOW ?
 			 E2FS_AGENT_WINDOW : remaining;
 	obs->recent = (policy->recent_alloc_avg_x8 + 4) / 8;
+	obs->file_blocks = ext2fs_get_stat_i_blocks(fs, ctx->inode) /
+			   (fs->blocksize / 512);
+	e2fs_monitor_observe(policy, obs, ctx->ino);
 read_mask:
 	return read_free_mask(fs->block_map, obs->start, total, &obs->free_mask);
 }
@@ -318,20 +398,29 @@ errcode_t e2fs_agent_allocate(ext2_filsys fs, blk64_t goal, blk64_t *block,
 		policy->write_allocations++;
 	policy->decisions++;
 	started = monotonic_ns();
-	if (policy->active &&
+	if ((policy->active || policy->monitor) &&
 	    !observe(fs, goal, baseline, ctx, policy, &obs) && obs.free_mask) {
+		if (!policy->active)
+			goto fallback;
 		offset = e2fs_agent_choose(policy->runtime, &obs, &prediction);
 		if (offset >= 0 && offset < E2FS_AGENT_WINDOW &&
 		    (obs.free_mask & (UINT64_C(1) << offset))) {
-			err = ext2fs_new_block2(fs, obs.start + offset,
-						 fs->block_map, block);
-			if (!err)
-				policy->changed += *block != baseline;
+			if (obs.start + offset != baseline) {
+				err = ext2fs_new_block2(fs, obs.start + offset,
+							 fs->block_map, block);
+				if (err)
+					goto done;
+			}
+			e2fs_monitor_shadow(policy, &obs, offset);
+			policy->changed += *block != baseline;
 			goto done;
 		}
 		/* Stop invoking a policy that has trapped or misallocated. */
 		policy->active = false;
 	}
+fallback:
+	if (obs.free_mask)
+		e2fs_monitor_shadow(policy, &obs, baseline - obs.start);
 	policy->fallbacks++;
 done:
 	if (started)

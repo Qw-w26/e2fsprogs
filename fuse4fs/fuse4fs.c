@@ -16,6 +16,7 @@
 
 #ifdef FUSE4FS_AGENT
 #include "../FSAgent/agent/agent_cache_manager.h"
+#include "../FSAgent/agent/cache_manager_monitor.h"
 #endif
 #include <pthread.h>
 #ifdef __linux__
@@ -749,6 +750,10 @@ static inline void fuse4fs_finish_timing(struct fuse4fs *ff, const char *func)
 static inline void __fuse4fs_finish(struct fuse4fs *ff, int ret,
 				    const char *func)
 {
+#ifdef FUSE4FS_AGENT
+	if (ff->fs && !strncmp(func, "op_", 3) && strcmp(func, "op_destroy"))
+		e2fs_monitor_operation(&ff->agent_policy, ff->fs);
+#endif
 	fuse4fs_finish_timing(ff, func);
 	if (ret)
 		dbg_printf(ff, "%s: libfuse ret=%d\n", func, ret);
@@ -2339,6 +2344,11 @@ static void op_mknod(fuse_req_t req, fuse_ino_t fino, const char *name,
 
 	ext2fs_inode_alloc_stats2(fs, child, 1, 0);
 
+#ifdef FUSE4FS_AGENT
+	if (S_ISREG(mode))
+		e2fs_monitor_create(&ff->agent_policy, child);
+#endif
+
 	ret = fuse4fs_propagate_default_acls(ff, parent, child, inode.i_mode);
 	if (ret)
 		goto out2;
@@ -2824,6 +2834,11 @@ write_out:
 	err = fuse4fs_write_inode(fs, ino, &inode);
 	if (err)
 		return translate_error(fs, ino, err);
+
+#ifdef FUSE4FS_AGENT
+	if (S_ISREG(inode.i_mode) && !inode.i_links_count)
+		e2fs_monitor_delete(&ff->agent_policy, ino);
+#endif
 
 	return 0;
 }
@@ -3891,6 +3906,9 @@ static void op_write(fuse_req_t req, fuse_ino_t fino EXT2FS_ATTR((unused)),
 	errcode_t err;
 	unsigned int got = 0;
 	int ret = 0;
+#ifdef FUSE4FS_AGENT
+	uint64_t old_size = 0;
+#endif
 
 	FUSE4FS_CHECK_CONTEXT(req);
 	FUSE4FS_CHECK_HANDLE(req, fh);
@@ -3920,7 +3938,8 @@ static void op_write(fuse_req_t req, fuse_ino_t fino EXT2FS_ATTR((unused)),
 	}
 
 #ifdef FUSE4FS_AGENT
-	if (ff->agent_policy.active) {
+	if (ff->agent_policy.enabled) {
+		old_size = EXT2_I_SIZE(ext2fs_file_get_inode(efp));
 		ff->agent_policy.write_ino = fh->ino;
 		ff->agent_policy.write_end =
 			ext2fs_div64_ceil((uint64_t)offset + len, fs->blocksize);
@@ -3942,6 +3961,11 @@ static void op_write(fuse_req_t req, fuse_ino_t fino EXT2FS_ATTR((unused)),
 out2:
 	err = ext2fs_file_close(efp);
 #ifdef FUSE4FS_AGENT
+	if (got && ff->agent_policy.write_ino)
+		e2fs_monitor_write(&ff->agent_policy, fh->ino, offset,
+				   (uint64_t)offset + got,
+				   (uint64_t)offset + got > old_size,
+				   ff->agent_policy.write_allocations);
 	e2fs_agent_finish_write(&ff->agent_policy);
 #endif
 	if (ret)
@@ -4174,12 +4198,20 @@ static void op_getxattr(fuse_req_t req, fuse_ino_t fino, const char *key,
 #ifdef FUSE4FS_AGENT
 	if (ino == EXT2_ROOT_INO &&
 	    (!strcmp(key, E2FS_AGENT_FALLBACK_XATTR) ||
-	     !strcmp(key, "user.e2fs_agent.stats"))) {
-		char count[96];
+	     !strcmp(key, "user.e2fs_agent.stats") ||
+	     !strcmp(key, "user.e2fs_agent.monitor"))) {
+		char count[128];
 
 		if (!strcmp(key, E2FS_AGENT_FALLBACK_XATTR))
 			plen = snprintf(count, sizeof(count), "%" PRIu64,
 					ff->agent_policy.fallbacks);
+		else if (!strcmp(key, "user.e2fs_agent.monitor"))
+			plen = snprintf(count, sizeof(count),
+					"%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64,
+					ff->agent_policy.detections,
+					ff->agent_policy.invocations,
+					ff->agent_policy.switches,
+					e2fs_monitor_operations(&ff->agent_policy));
 		else
 			plen = snprintf(count, sizeof(count),
 					"%" PRIu64 ",%" PRIu64 ",%" PRIu64,
@@ -4815,6 +4847,10 @@ static void op_create(fuse_req_t req, fuse_ino_t fino, const char *name,
 	if (ret)
 		goto out2;
 
+#ifdef FUSE4FS_AGENT
+	if (S_ISREG(inode.i_mode))
+		e2fs_monitor_create(&ff->agent_policy, child);
+#endif
 	fp->flags &= ~O_TRUNC;
 	ret = fuse4fs_open_file(ff, ctxt, child, name != NULL, fp);
 	if (ret)

@@ -74,17 +74,22 @@ agent_libs += -L$(WASMTIME_DIR)/lib -Wl,-rpath,$(WASMTIME_DIR)/lib
 endif
 agent_libs += -lwasmtime
 agent_tests = $(agent_dir)/../tests
-agent_objects = agent_cache_manager.o agent_config.o agent_transport.o \
+agent_objects = agent_cache_manager.o cache_manager_monitor.o agent_config.o agent_transport.o \
 	agent_validate.o agent_smoke.o
 FUSE4FS_OBJS += $(agent_objects)
 
-fuse4fs.o: $(agent_dir)/agent_cache_manager.h $(srcdir)/Makefile.in
+fuse4fs.o: $(agent_dir)/agent_cache_manager.h $(agent_dir)/cache_manager_monitor.h $(srcdir)/Makefile.in
 fuse4fs.o: CFLAGS += $(agent_cflags) -DFUSE4FS_AGENT \
 	-DFUSE4FS_AGENT_PROMPT='"$(abspath $(top_srcdir)/FSAgent/prompt/system.md)"' \
 	-DFUSE4FS_AGENT_WORKSPACE='"$(abspath $(top_srcdir)/agent_workspace)"'
 
 agent_cache_manager.o: $(agent_dir)/agent_cache_manager.c \
-		$(agent_dir)/agent_cache_manager.h $(agent_dir)/openai_agent.h
+		$(agent_dir)/agent_cache_manager.h $(agent_dir)/openai_agent.h \
+		$(agent_dir)/cache_manager_monitor.h
+	$(Q) $(CC) -c $(ALL_CFLAGS) $(agent_cflags) $< -o $@
+
+cache_manager_monitor.o: $(agent_dir)/cache_manager_monitor.c \
+		$(agent_dir)/cache_manager_monitor.h $(agent_dir)/agent_cache_manager.h
 	$(Q) $(CC) -c $(ALL_CFLAGS) $(agent_cflags) $< -o $@
 
 agent_config.o: $(agent_dir)/openai_agent.c $(agent_dir)/openai_agent.h
@@ -103,7 +108,7 @@ tst_agent_policy: $(agent_tests)/validate.c $(filter-out agent_validate.o,$(agen
 		$(STATIC_LIBEXT2FS) $(DEPSTATIC_LIBCOM_ERR)
 	$(Q) $(CC) $(ALL_CFLAGS) $(agent_cflags) -D_GNU_SOURCE -DE2FS_AGENT_TEST \
 		$(ALL_LDFLAGS) -o $@ $(filter %.c %.o,$^) \
-		$(STATIC_LIBEXT2FS) $(STATIC_LIBCOM_ERR) $(SYSLIBS) $(agent_libs)
+		$(STATIC_LIBEXT2FS) $(STATIC_LIBCOM_ERR) $(SYSLIBS) $(agent_libs) -pthread
 
 fullcheck check:: tst_agent_policy
 	$(Q) $(TESTENV) ./tst_agent_policy
