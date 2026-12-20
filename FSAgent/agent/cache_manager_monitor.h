@@ -20,6 +20,9 @@ struct e2fs_agent_monitor;
 int e2fs_monitor_init(struct e2fs_agent_policy *policy, const char *config,
 		      const char *prompt, const char *workspace);
 void e2fs_monitor_close(struct e2fs_agent_policy *policy);
+/* The mount owns the monitor until all callbacks have stopped. */
+void e2fs_monitor_lock_runtime(struct e2fs_agent_policy *policy);
+void e2fs_monitor_unlock_runtime(struct e2fs_agent_policy *policy);
 void e2fs_monitor_create(struct e2fs_agent_policy *policy, ext2_ino_t ino);
 void e2fs_monitor_delete(struct e2fs_agent_policy *policy, ext2_ino_t ino);
 void e2fs_monitor_write(struct e2fs_agent_policy *policy, ext2_ino_t ino,

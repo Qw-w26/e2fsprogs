@@ -4,11 +4,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef HAVE_TIME_H
 #include <time.h>
+#endif
 #include <json-c/json.h>
 
 #include "agent_cache_manager.h"
 #include "cache_manager_monitor.h"
+
+/* See agent_doc/oracle23-calibration.md for the pilot sweep. */
+#define CHANGE_THRESHOLD 0.30
+#define CHANGE_PERIODS 3
+#define REQUEST_MIN_OPS 1000
+#define REQUEST_MIN_ALLOCATIONS 128
+#define REQUEST_COOLDOWN_SECONDS 5
 
 /* Each completed FUSE operation contributes one sample, including reads. */
 struct sample {
@@ -34,6 +43,7 @@ struct generation {
 };
 
 struct e2fs_agent_monitor {
+	pthread_mutex_t runtime_lock;
 	struct sample pending, reference[E2FS_MONITOR_REFERENCE];
 	struct sample current[E2FS_MONITOR_CURRENT];
 	struct inode_history inode[E2FS_MONITOR_INODES];
@@ -48,6 +58,7 @@ struct e2fs_agent_monitor {
 	double features[E2FS_MONITOR_FEATURES];
 	char *config, *prompt, *workspace;
 	struct generation *job;
+	bool trace;
 };
 
 static uint64_t now_seconds(void)
@@ -76,6 +87,10 @@ int e2fs_monitor_init(struct e2fs_agent_policy *policy, const char *config,
 
 	if (!m)
 		return -1;
+	if (pthread_mutex_init(&m->runtime_lock, NULL)) {
+		free(m);
+		return -1;
+	}
 	policy->monitor = m;
 	m->config = realpath(config, NULL);
 	m->prompt = realpath(prompt, NULL);
@@ -85,7 +100,20 @@ int e2fs_monitor_init(struct e2fs_agent_policy *policy, const char *config,
 		return -1;
 	}
 	m->last_attempt_time = now_seconds();
+	m->trace = getenv("E2FS_AGENT_CALIBRATION_TRACE") != NULL;
 	return 0;
+}
+
+void e2fs_monitor_lock_runtime(struct e2fs_agent_policy *policy)
+{
+	if (policy->monitor)
+		pthread_mutex_lock(&policy->monitor->runtime_lock);
+}
+
+void e2fs_monitor_unlock_runtime(struct e2fs_agent_policy *policy)
+{
+	if (policy->monitor)
+		pthread_mutex_unlock(&policy->monitor->runtime_lock);
 }
 
 void e2fs_monitor_create(struct e2fs_agent_policy *policy, ext2_ino_t ino)
@@ -253,6 +281,7 @@ void e2fs_monitor_close(struct e2fs_agent_policy *policy)
 	free(m->config);
 	free(m->prompt);
 	free(m->workspace);
+	pthread_mutex_destroy(&m->runtime_lock);
 	free(m);
 	policy->monitor = NULL;
 }
@@ -283,26 +312,30 @@ bool e2fs_monitor_try_candidate(struct e2fs_agent_policy *policy,
 	struct e2fs_agent_runtime *old;
 	unsigned int i, prediction;
 	int score, offset;
+	bool accepted = false;
 
 	*old_score = *new_score = 0;
-	if (!m || m->shadow_count < 16 || !candidate->active)
+	if (!m || !candidate->active)
 		return false;
+	e2fs_monitor_lock_runtime(policy);
+	if (m->shadow_count < 16)
+		goto out;
 	for (i = 0; i < m->shadow_count; i++) {
 		const struct e2fs_agent_observation *obs = &m->shadow[i];
 
 		offset = e2fs_agent_choose(candidate->runtime, obs, &prediction);
 		score = utility(obs, offset);
 		if (score < 0)
-			return false;
+			goto out;
 		*new_score += score;
 		score = utility(obs, m->shadow_offsets[i]);
 		if (score < 0)
-			return false;
+			goto out;
 		*old_score += score;
 	}
 	if (*new_score <= *old_score ||
 	    (candidate->source && e2fs_agent_publish(m->workspace, candidate->source)))
-		return false;
+		goto out;
 	old = policy->runtime;
 	policy->runtime = candidate->runtime;
 	policy->active = true;
@@ -310,7 +343,10 @@ bool e2fs_monitor_try_candidate(struct e2fs_agent_policy *policy,
 	policy->switches++;
 	m->shadow_count = 0;
 	m->shadow_pos = 0;
-	return true;
+	accepted = true;
+out:
+	e2fs_monitor_unlock_runtime(policy);
+	return accepted;
 }
 
 static void poll_generation(struct e2fs_agent_policy *policy)
@@ -400,6 +436,18 @@ void e2fs_monitor_operation(struct e2fs_agent_policy *policy, ext2_filsys fs)
 	if (!m)
 		return;
 	m->operations++;
+	if (m->trace) {
+		const struct sample *s = &m->pending;
+
+		fprintf(stderr, "allocation_agent_sample %llu,%llu,%llu,%u,%llu,%u,%u,%u,%u,%u,%u,%u,%u,%u,%llu\n",
+			(unsigned long long)m->operations,
+			(unsigned long long)(now_seconds() - m->last_attempt_time),
+			(unsigned long long)policy->decisions,
+			s->writes, (unsigned long long)s->blocks, s->small,
+			s->large, s->sequential, s->extend, s->interleaved,
+			s->allocations, s->creates, s->deletes, s->lifetimes,
+			(unsigned long long)s->lifetime_ops);
+	}
 	poll_generation(policy);
 	if (m->reference_count < E2FS_MONITOR_REFERENCE) {
 		m->reference[m->reference_count++] = m->pending;
@@ -429,20 +477,22 @@ void e2fs_monitor_operation(struct e2fs_agent_policy *policy, ext2_filsys fs)
 		changed += delta >= 0.25;
 	}
 	m->score = total / E2FS_MONITOR_FEATURES;
-	if (m->score >= 0.20 && changed >= 2)
+	if (m->score >= CHANGE_THRESHOLD && changed >= 2)
 		m->consecutive++;
 	else
 		m->consecutive = 0;
 	if (policy->debug)
 		fprintf(stderr, "allocation_agent_monitor ops=%llu score=%.3f changed=%u consecutive=%u\n",
 			(unsigned long long)m->operations, m->score, changed, m->consecutive);
-	if (m->consecutive >= 2) {
+	if (m->consecutive >= CHANGE_PERIODS) {
 		policy->detections++;
 		fprintf(stderr, "allocation_agent_detection ops=%llu score=%.3f\n",
 			(unsigned long long)m->operations, m->score);
-		if (!m->job && m->operations - m->last_attempt_ops >= 1000 &&
-		    policy->decisions - m->last_attempt_allocations >= 128 &&
-		    now_seconds() - m->last_attempt_time >= 5)
+		if (!m->trace && !m->job &&
+		    m->operations - m->last_attempt_ops >= REQUEST_MIN_OPS &&
+		    policy->decisions - m->last_attempt_allocations >=
+			    REQUEST_MIN_ALLOCATIONS &&
+		    now_seconds() - m->last_attempt_time >= REQUEST_COOLDOWN_SECONDS)
 			request_generation(policy, fs);
 		/* Relearn the stable phase after a significant change. */
 		m->reference_count = E2FS_MONITOR_CURRENT;

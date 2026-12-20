@@ -1,6 +1,8 @@
 #include "config.h"
 
+#ifdef HAVE_INTTYPES_H
 #include <inttypes.h>
+#endif
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>

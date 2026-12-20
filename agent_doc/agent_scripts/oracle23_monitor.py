@@ -18,7 +18,8 @@ def read_stats(mount):
                     map(int, values)))
 
 
-def replay(root, output, config, phases, enabled, iterations):
+def replay(root, output, config, phases, enabled, iterations, calibration=False,
+           seed=23):
     output.mkdir()
     image = output / 'disk.img'
     mount = output / 'mnt'
@@ -30,6 +31,9 @@ def replay(root, output, config, phases, enabled, iterations):
     env = os.environ.copy()
     env.pop('E2FS_AGENT_CONFIG', None)
     env.pop('E2FS_AGENT_PROMPT', None)
+    env.pop('E2FS_AGENT_CALIBRATION_TRACE', None)
+    if calibration:
+        env['E2FS_AGENT_CALIBRATION_TRACE'] = '1'
     if enabled:
         env['E2FS_AGENT_CONFIG'] = str(config)
     logfile = output / 'mount.log'
@@ -52,12 +56,16 @@ def replay(root, output, config, phases, enabled, iterations):
             time.sleep(.05)
         else:
             raise RuntimeError('mount timeout')
-        rng = random.Random(23)
+        rng = random.Random(seed)
         start = time.monotonic()
         for phase, kind in enumerate(phases):
             before = read_stats(mount)
             total_bytes = io_ns = 0
-            count = iterations * 5 if output.name.startswith('sudden-') and phase == 2 else iterations
+            count = iterations
+            if output.name.startswith('pulse-') and phase == 1:
+                count = 8
+            if not calibration and output.name.startswith('sudden-') and phase == 2:
+                count *= 5
             for i in range(count):
                 # Small variation preserves the dominant write size.
                 size = 4096 if kind == 'small' else 8192 if kind == 'variation' and rng.random() < .1 else 4096 if kind == 'variation' else 65536
@@ -107,19 +115,23 @@ def main():
     parser.add_argument('--config', required=True, type=Path)
     parser.add_argument('--iterations', type=int, default=1200)
     parser.add_argument('--cases', nargs='+', default=['fixed', 'minor', 'sudden', 'repeated'])
+    parser.add_argument('--calibration', action='store_true')
+    parser.add_argument('--seed', type=int, default=23)
     args = parser.parse_args()
     root = Path.cwd()
     output = args.output.resolve()
     output.mkdir()
     phases = {'fixed': ['small', 'small'], 'minor': ['small', 'variation'],
               'sudden': ['small', 'large', 'large'],
-              'repeated': ['small', 'large', 'small', 'large']}
+              'repeated': ['small', 'large', 'small', 'large'],
+              'pulse': ['small', 'large', 'small']}
     for name in args.cases:
-        for enabled in (True, False):
+        for enabled in ((True,) if args.calibration else (True, False)):
             target = output / (name + ('-on' if enabled else '-off'))
             replay(root, target, args.config.resolve(), phases[name], enabled,
-                   args.iterations)
-    summarize(output, args.cases)
+                   args.iterations, args.calibration, args.seed)
+    if not args.calibration:
+        summarize(output, args.cases)
 
 
 def summarize(output, cases):

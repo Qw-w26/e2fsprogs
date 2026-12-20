@@ -1793,13 +1793,9 @@ static errcode_t fuse4fs_agent_allocate(ext2_filsys fs, blk64_t goal,
 					blk64_t *block, struct blk_alloc_ctx *ctx)
 {
 	struct fuse4fs *ff = fs->priv_data;
-	bool active = ff->agent_policy.active;
-	errcode_t err;
 
-	err = e2fs_agent_allocate(fs, goal, block, ctx, &ff->agent_policy);
-	if (active && !ff->agent_policy.active)
-		err_printf(ff, "Allocation Agent policy disabled after a runtime failure.\n");
-	return err;
+	/* The caller holds bfl for the bitmap and workload state. */
+	return e2fs_agent_allocate(fs, goal, block, ctx, &ff->agent_policy);
 }
 #endif
 

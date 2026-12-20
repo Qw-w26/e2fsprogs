@@ -1,9 +1,7 @@
 Write and finish the C allocation policy within 1 minute. Return a single JSON
 object of the form {"files":{"policy.c":"complete freestanding C source"}}.
-The host applies these edits relative to agent_workspace. A string creates or
-replaces a file. A null value deletes an existing file. The input includes the
-workspace's top-level names. Any nested file must be under an existing
-workspace directory. Do not request file edits outside agent_workspace.
+Return only the `policy.c` source. The host validates the candidate before
+publishing the accepted policy to its workspace.
 
 Implement this exact function in policy.c:
 

@@ -49,6 +49,7 @@ int e2fs_agent_load(ext2_filsys fs, const char *config_path,
 		    const char *prompt_path, const char *workspace,
 		    struct e2fs_agent_policy *policy);
 struct json_object *e2fs_agent_input(ext2_filsys fs);
+const char *e2fs_agent_policy_source(struct json_object *answer);
 int e2fs_agent_generate(struct json_object *input, const char *config_path,
 			const char *prompt_path, const char *workspace,
 			struct e2fs_agent_policy *policy);

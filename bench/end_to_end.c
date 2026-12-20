@@ -9,7 +9,9 @@
 #if defined(__linux__) && defined(HAVE_SYS_XATTR_H)
 #include <sys/xattr.h>
 #endif
+#ifdef HAVE_TIME_H
 #include <time.h>
+#endif
 #include <unistd.h>
 
 #include "bench.h"

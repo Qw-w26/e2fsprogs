@@ -19,7 +19,6 @@
 #include "openai_agent.h"
 
 #define POLICY_FILE "policy.c"
-#define MAX_WORKSPACE_EDITS 32
 
 /* Bootstrap with a bounded best-fit planner before any workload is observed. */
 static const char initial_policy[] =
@@ -45,49 +44,6 @@ static const char initial_policy[] =
 	"    return 64 * remaining + best;\n"
 	"}\n";
 
-/* Walk relative directory components without following workspace symlinks. */
-static int open_parent(int workspace, char *path, char **name)
-{
-	char *segment = path, *slash;
-	int parent = dup(workspace), child;
-
-	if (parent < 0)
-		return -1;
-	while ((slash = strchr(segment, '/'))) {
-		*slash = '\0';
-		child = openat(parent, segment, O_RDONLY | O_DIRECTORY |
-			       O_NOFOLLOW | O_CLOEXEC);
-		close(parent);
-		if (child < 0)
-			return -1;
-		parent = child;
-		segment = slash + 1;
-	}
-	*name = segment;
-	return parent;
-}
-
-static bool valid_path(const char *path)
-{
-	const char *end;
-	size_t length;
-
-	if (strlen(path) > 1024)
-		return false;
-	for (;;) {
-		end = strchr(path, '/');
-		length = end ? (size_t)(end - path) : strlen(path);
-		if (!length || length > 255 ||
-		    (length == 1 && path[0] == '.') ||
-		    (length == 2 && !strncmp(path, "..", 2)) ||
-		    !strncmp(path, ".agent-", 7))
-			return false;
-		if (!end)
-			return true;
-		path = end + 1;
-	}
-}
-
 static int write_source(int parent, const char *name, const char *data,
 			size_t length)
 {
@@ -112,43 +68,24 @@ static int write_source(int parent, const char *name, const char *data,
 	return status;
 }
 
-static int edit_file(int workspace, const char *path, struct json_object *file)
+const char *e2fs_agent_policy_source(struct json_object *answer)
 {
-	char *copy = strdup(path), *name;
-	int parent, status;
+	struct json_object *files, *source;
+	size_t length;
+	const char *text;
 
-	if (!copy)
-		return -1;
-	parent = open_parent(workspace, copy, &name);
-	if (parent < 0) {
-		free(copy);
-		return -1;
-	}
-	if (file)
-		status = write_source(parent, name, json_object_get_string(file),
-				      json_object_get_string_len(file));
-	else
-		status = unlinkat(parent, name, 0) && errno != ENOENT;
-	close(parent);
-	free(copy);
-	return status;
-}
-
-static int apply_edits(int workspace, struct json_object *files)
-{
-	json_object_object_foreach(files, path, file) {
-		if (!valid_path(path) ||
-		    (file && (!json_object_is_type(file, json_type_string) ||
-		     json_object_get_string_len(file) > E2FS_AGENT_SOURCE_LIMIT ||
-		     memchr(json_object_get_string(file), '\0',
-			    json_object_get_string_len(file)))))
-			return -1;
-	}
-	json_object_object_foreach(files, name, value) {
-		if (strcmp(name, POLICY_FILE) && edit_file(workspace, name, value))
-			return -1;
-	}
-	return 0;
+	if (!json_object_is_type(answer, json_type_object) ||
+	    json_object_object_length(answer) != 1 ||
+	    !json_object_object_get_ex(answer, "files", &files) ||
+	    !json_object_is_type(files, json_type_object) ||
+	    json_object_object_length(files) != 1 ||
+	    !json_object_object_get_ex(files, POLICY_FILE, &source) ||
+	    !json_object_is_type(source, json_type_string))
+		return NULL;
+	length = json_object_get_string_len(source);
+	text = json_object_get_string(source);
+	return length && length <= E2FS_AGENT_SOURCE_LIMIT &&
+	       !memchr(text, '\0', length) ? text : NULL;
 }
 
 struct json_object *e2fs_agent_input(ext2_filsys fs)
@@ -215,8 +152,9 @@ int e2fs_agent_generate(struct json_object *input, const char *config_path,
 			struct e2fs_agent_policy *policy)
 {
 	struct agent_config config;
-	struct json_object *answer = NULL, *files, *source;
-	int dir = -1, status = -1;
+	struct json_object *answer = NULL;
+	const char *source;
+	int status = -1;
 
 	policy->enabled = true;
 	if (agent_config_read(config_path, &config))
@@ -226,40 +164,22 @@ int e2fs_agent_generate(struct json_object *input, const char *config_path,
 		status = 0;
 		goto out;
 	}
-	if (mkdir(workspace, 0700) && errno != EEXIST)
-		goto out;
-	dir = open(workspace, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-	if (dir < 0)
-		goto out;
-
 	if (policy->debug)
 		fprintf(stderr, "allocation_agent_start input=%s\n",
 			json_object_to_json_string_ext(input, JSON_C_TO_STRING_PLAIN));
 	answer = agent_request(&config, prompt_path, input);
-	if (!json_object_is_type(answer, json_type_object) ||
-	    json_object_object_length(answer) != 1 ||
-	    !json_object_object_get_ex(answer, "files", &files) ||
-	    !json_object_is_type(files, json_type_object) ||
-	    json_object_object_length(files) > MAX_WORKSPACE_EDITS ||
-	    apply_edits(dir, files) ||
-	    !json_object_object_get_ex(files, POLICY_FILE, &source) ||
-	    !source)
+	source = e2fs_agent_policy_source(answer);
+	if (!source || e2fs_agent_validate(workspace, source, strlen(source), policy))
 		goto out;
-
-	if (e2fs_agent_validate(workspace, json_object_get_string(source),
-				json_object_get_string_len(source), policy))
-		goto out;
-	policy->source = strdup(json_object_get_string(source));
+	policy->source = strdup(source);
 	if (!policy->source)
 		goto out;
 	if (policy->debug)
 		fprintf(stderr, "allocation_agent_policy output=%s\n",
-			json_object_to_json_string_ext(source, JSON_C_TO_STRING_PLAIN));
+			json_object_to_json_string_ext(answer, JSON_C_TO_STRING_PLAIN));
 	status = 1;
 
 out:
-	if (dir >= 0)
-		close(dir);
 	json_object_put(answer);
 	agent_config_free(&config);
 	return status;
@@ -394,6 +314,7 @@ errcode_t e2fs_agent_allocate(ext2_filsys fs, blk64_t goal, blk64_t *block,
 	if (err)
 		return err;
 	*block = baseline;
+	e2fs_monitor_lock_runtime(policy);
 	if (policy->write_ino && policy->write_ino == ctx->ino)
 		policy->write_allocations++;
 	policy->decisions++;
@@ -417,6 +338,8 @@ errcode_t e2fs_agent_allocate(ext2_filsys fs, blk64_t goal, blk64_t *block,
 		}
 		/* Stop invoking a policy that has trapped or misallocated. */
 		policy->active = false;
+		if (policy->monitor)
+			fprintf(stderr, "Allocation Agent policy disabled after a runtime failure.\n");
 	}
 fallback:
 	if (obs.free_mask)
@@ -434,5 +357,6 @@ done:
 			(uint64_t)obs.start, (uint64_t)goal, obs.free_mask,
 			obs.adjacent, obs.remaining, obs.recent, prediction,
 			(uint64_t)baseline, (uint64_t)*block, offset, (long)err);
+	e2fs_monitor_unlock_runtime(policy);
 	return err;
 }

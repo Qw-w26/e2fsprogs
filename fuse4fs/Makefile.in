@@ -98,13 +98,15 @@ agent_config.o: $(agent_dir)/openai_agent.c $(agent_dir)/openai_agent.h
 agent_transport.o: $(agent_dir)/openai_agent/adapter.c $(agent_dir)/openai_agent.h
 	$(Q) $(CC) -c $(ALL_CFLAGS) $(agent_cflags) $< -o $@
 
-agent_validate.o: $(agent_tests)/validate.c $(agent_dir)/agent_cache_manager.h
+agent_validate.o: $(agent_tests)/validate.c $(agent_dir)/agent_cache_manager.h \
+		$(agent_dir)/cache_manager_monitor.h $(agent_dir)/openai_agent.h
 	$(Q) $(CC) -c $(ALL_CFLAGS) $(agent_cflags) -D_GNU_SOURCE $< -o $@
 
 agent_smoke.o: $(agent_tests)/smoke.c $(agent_dir)/agent_cache_manager.h
 	$(Q) $(CC) -c $(ALL_CFLAGS) $< -o $@
 
 tst_agent_policy: $(agent_tests)/validate.c $(filter-out agent_validate.o,$(agent_objects)) \
+		$(agent_dir)/cache_manager_monitor.h $(agent_dir)/openai_agent.h \
 		$(STATIC_LIBEXT2FS) $(DEPSTATIC_LIBCOM_ERR)
 	$(Q) $(CC) $(ALL_CFLAGS) $(agent_cflags) -D_GNU_SOURCE -DE2FS_AGENT_TEST \
 		$(ALL_LDFLAGS) -o $@ $(filter %.c %.o,$^) \

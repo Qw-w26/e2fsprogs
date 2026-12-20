@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,11 +10,15 @@
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#ifdef HAVE_TIME_H
+#include <time.h>
+#endif
 #include <unistd.h>
 #include <wasmtime.h>
 
 #include "../agent/agent_cache_manager.h"
 #include "../agent/cache_manager_monitor.h"
+#include "../agent/openai_agent.h"
 
 #ifdef E2FS_AGENT_TEST
 
@@ -28,10 +33,74 @@ struct policy_case {
 	"int allocate_block(unsigned long long start, " \
 	"unsigned long long goal, unsigned long long free_mask)"
 
+struct switch_attempt {
+	struct e2fs_agent_policy *active, *candidate;
+	pthread_barrier_t ready;
+	int old_score, new_score;
+	bool switched;
+};
+
+static void *switch_candidate(void *arg)
+{
+	struct switch_attempt *attempt = arg;
+
+	pthread_barrier_wait(&attempt->ready);
+	attempt->switched = e2fs_monitor_try_candidate(attempt->active,
+				attempt->candidate, &attempt->old_score,
+				&attempt->new_score);
+	return NULL;
+}
+
+static bool switch_waits_for_reader(struct switch_attempt *attempt)
+{
+	pthread_t worker;
+	struct timespec deadline;
+	int status;
+
+	if (pthread_barrier_init(&attempt->ready, NULL, 2))
+		return false;
+	e2fs_monitor_lock_runtime(attempt->active);
+	status = pthread_create(&worker, NULL, switch_candidate, attempt);
+	if (status) {
+		e2fs_monitor_unlock_runtime(attempt->active);
+		pthread_barrier_destroy(&attempt->ready);
+		return false;
+	}
+	pthread_barrier_wait(&attempt->ready);
+	clock_gettime(CLOCK_REALTIME, &deadline);
+	deadline.tv_nsec += 100000000;
+	if (deadline.tv_nsec >= 1000000000) {
+		deadline.tv_nsec -= 1000000000;
+		deadline.tv_sec++;
+	}
+	status = pthread_timedjoin_np(worker, NULL, &deadline);
+	e2fs_monitor_unlock_runtime(attempt->active);
+	if (status)
+		pthread_join(worker, NULL);
+	pthread_barrier_destroy(&attempt->ready);
+	return status == ETIMEDOUT && attempt->switched &&
+	       attempt->new_score > attempt->old_score;
+}
+
+static bool policy_reply_is_scoped(void)
+{
+	struct json_object *valid = agent_parse_json(
+		"{\"files\":{\"policy.c\":\"code\"}}");
+	struct json_object *extra = agent_parse_json(
+		"{\"files\":{\"policy.c\":\"code\",\"notes\":null}}");
+	bool result = e2fs_agent_policy_source(valid) &&
+		      !e2fs_agent_policy_source(extra);
+
+	json_object_put(valid);
+	json_object_put(extra);
+	return result;
+}
+
 static int test_shadow_switch(const char *directory)
 {
 	struct e2fs_agent_policy active = { .enabled = true };
 	struct e2fs_agent_policy candidate = { .enabled = true };
+	struct switch_attempt attempt = { .active = &active, .candidate = &candidate };
 	struct e2fs_agent_observation obs = {
 		.start = 100, .goal = 100, .free_mask = 0xf1,
 		.adjacent = 0x10, .remaining = 4,
@@ -50,9 +119,9 @@ static int test_shadow_switch(const char *directory)
 	replacement = candidate.runtime;
 	for (i = 0; i < 16; i++)
 		e2fs_monitor_shadow(&active, &obs, 0);
-	if (!e2fs_monitor_try_candidate(&active, &candidate, &old_score, &new_score) ||
+	if (!switch_waits_for_reader(&attempt) ||
 	    active.runtime != replacement || candidate.runtime != original ||
-	    active.switches != 1 || new_score <= old_score)
+	    active.switches != 1)
 		goto out;
 	for (i = 0; i < 16; i++)
 		e2fs_monitor_shadow(&active, &obs, 4);
@@ -133,6 +202,10 @@ int main(void)
 	}
 	if (test_shadow_switch(directory)) {
 		fprintf(stderr, "Agent shadow switch test failed\n");
+		failed = 1;
+	}
+	if (!policy_reply_is_scoped()) {
+		fprintf(stderr, "Agent accepted an out-of-scope reply\n");
 		failed = 1;
 	}
 	if (rmdir(directory))
