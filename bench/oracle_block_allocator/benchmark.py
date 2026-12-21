@@ -703,6 +703,7 @@ def replay(build, target, image, trace, settings, backend, plan, prompt, extra_e
     mount = target / "mnt"
     mount.mkdir()
     logfile = target / "mount.log"
+    timing_log = target / "fuse-timing.log"
     device = run("losetup", "--find", "--show", "--direct-io=on", image).strip()
     daemon = None
     events, phases, snapshots, batches, map_times = [], [], [], [], []
@@ -712,8 +713,7 @@ def replay(build, target, image, trace, settings, backend, plan, prompt, extra_e
         with ExitStack() as logs:
             stream = logs.enter_context(logfile.open("w"))
             options = ["-o", "timing"] if fuse_timing else []
-            output = logs.enter_context((target / "fuse-timing.log").open("w")) \
-                if fuse_timing else stream
+            output = logs.enter_context(timing_log.open("w")) if fuse_timing else stream
             daemon = subprocess.Popen([daemon_bin, "-f", *options, device, mount],
                                       stdout=output, stderr=stream, env=env)
         deadline = time.monotonic() + 120
@@ -721,6 +721,8 @@ def replay(build, target, image, trace, settings, backend, plan, prompt, extra_e
             if daemon.poll() is not None:
                 raise RuntimeError(f"mount failed, see {logfile}")
             log = logfile.read_text()
+            if fuse_timing:
+                log += timing_log.read_text()
             if backend == "agent" and "policy unavailable" in log:
                 raise AgentStartupError(f"Agent startup failed, see {logfile}")
             if os.path.ismount(mount) and (backend != "agent" or
