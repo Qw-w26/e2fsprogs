@@ -46,7 +46,7 @@ static int operation(int dir, char op, unsigned int id, uint64_t start,
 	if (op == 'w')
 		for (i = 0; i < size; i++)
 			buffer[i] = pattern(id, offset + i);
-	if (op == 'r' || op == 'w' || op == 's') {
+	if (op == 'r' || op == 'w' || op == 's' || op == 'm') {
 		fd = openat(dir, name, flags);
 		if (fd < 0)
 			return -1;
@@ -124,7 +124,7 @@ int main(int argc, char **argv)
 		count = 0;
 		fields = sscanf(line, " %c %u %" SCNu64 " %u %c",
 				&op, &id, &start, &count, &trailing);
-		if (!((fields == 2 && strchr("cds", op)) ||
+		if (!((fields == 2 && strchr("cdsm", op)) ||
 		      (fields == 4 && strchr("rw", op) && count &&
 		       count <= MAX_REQUEST_BLOCKS &&
 		       start <= (uint64_t)INT64_MAX / BLOCK_SIZE - count))) {
